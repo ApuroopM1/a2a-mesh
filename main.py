@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from supabase import create_client, Client
 
@@ -142,6 +143,14 @@ app = FastAPI(
     title="A2A Mesh — Capture Proxy",
     description="Phase 0 alpha. Captures agent events, prints them, persists to Supabase.",
     version="0.0.1",
+)
+
+# Allow the dashboard (running as a local file or other origin) to read from the proxy.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],          # for local dev / demo; tighten before production
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 
@@ -309,4 +318,54 @@ def get_events_by_transaction(transaction_id: str):
         "transaction_id": transaction_id,
         "event_count": len(events),
         "events": events,
+    }
+
+@app.get("/events")
+def list_recent_events(limit: int = 50):
+    """
+    List the most recent captured events (newest first).
+    Used by the dashboard to show a live feed.
+    """
+    try:
+        response = (
+            supabase.table("agent_events")
+            .select("*")
+            .order("created_at", desc=True)
+            .limit(limit)
+            .execute()
+        )
+    except Exception as e:
+        print(f"  [!] Supabase query failed: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to list events: {e}")
+
+    events = response.data or []
+    return {"count": len(events), "events": events}
+
+
+@app.get("/decisions")
+def list_recent_decisions(limit: int = 50):
+    """
+    List the most recent policy decisions (newest first).
+    Used by the dashboard to show allowed/blocked activity.
+    """
+    try:
+        response = (
+            supabase.table("policy_decisions")
+            .select("*")
+            .order("decided_at", desc=True)
+            .limit(limit)
+            .execute()
+        )
+    except Exception as e:
+        print(f"  [!] Supabase query failed: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to list decisions: {e}")
+
+    decisions = response.data or []
+    allowed = sum(1 for d in decisions if d["decision"] == "allowed")
+    rejected = sum(1 for d in decisions if d["decision"] == "rejected")
+    return {
+        "count": len(decisions),
+        "allowed_count": allowed,
+        "rejected_count": rejected,
+        "decisions": decisions,
     }

@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>A2A Mesh — Live Governance Dashboard</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #141925;
+    --border: #232a3a;
+    --text: #e4e8f1;
+    --muted: #8a93a6;
+    --green: #2ecc71;
+    --red: #ff5757;
+    --blue: #4a9eff;
+    --accent: #6c5ce7;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    padding: 28px;
+    line-height: 1.5;
+  }
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 24px;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  .title { font-size: 22px; font-weight: 700; letter-spacing: -0.3px; }
+  .title span { color: var(--accent); }
+  .subtitle { color: var(--muted); font-size: 13px; margin-top: 2px; }
+  .status {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 13px; color: var(--muted);
+  }
+  .dot {
+    width: 9px; height: 9px; border-radius: 50%;
+    background: var(--green); box-shadow: 0 0 8px var(--green);
+    animation: pulse 1.5s infinite;
+  }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 14px;
+    margin-bottom: 24px;
+  }
+  .stat {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px 20px;
+  }
+  .stat .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; }
+  .stat .value { font-size: 34px; font-weight: 700; margin-top: 6px; }
+  .stat.allowed .value { color: var(--green); }
+  .stat.blocked .value { color: var(--red); }
+  .stat.total .value { color: var(--blue); }
+  .feed-title { font-size: 15px; font-weight: 600; margin-bottom: 12px; color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; }
+  th {
+    text-align: left; padding: 10px 14px;
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px;
+    color: var(--muted); border-bottom: 1px solid var(--border);
+  }
+  td { padding: 12px 14px; font-size: 13px; border-bottom: 1px solid var(--border); }
+  tr { transition: background 0.3s; }
+  tr.new-row { animation: flash 1.2s ease-out; }
+  @keyframes flash { 0% { background: rgba(108,92,231,0.25); } 100% { background: transparent; } }
+  .badge {
+    display: inline-block; padding: 3px 10px; border-radius: 20px;
+    font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.3px;
+  }
+  .badge.allowed { background: rgba(46,204,113,0.15); color: var(--green); }
+  .badge.rejected { background: rgba(255,87,87,0.15); color: var(--red); }
+  .agent { font-family: "SF Mono", Menlo, monospace; font-size: 12px; }
+  .reason { color: var(--muted); font-size: 12px; max-width: 360px; }
+  .empty { text-align: center; color: var(--muted); padding: 40px; }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <div class="title">A2A <span>Mesh</span> — Live Governance</div>
+      <div class="subtitle">Real-time agent traffic, policy enforcement & audit trail</div>
+    </div>
+    <div class="status"><span class="dot"></span> Live · auto-refreshing</div>
+  </div>
+
+  <div class="stats">
+    <div class="stat total"><div class="label">Total Decisions</div><div class="value" id="total">—</div></div>
+    <div class="stat allowed"><div class="label">Allowed</div><div class="value" id="allowed">—</div></div>
+    <div class="stat blocked"><div class="label">Blocked by Policy</div><div class="value" id="blocked">—</div></div>
+  </div>
+
+  <div class="feed-title">Recent Agent Activity</div>
+  <table>
+    <thead>
+      <tr>
+        <th>Decision</th>
+        <th>Source Agent</th>
+        <th>Target</th>
+        <th>Policy / Reason</th>
+        <th>Time</th>
+      </tr>
+    </thead>
+    <tbody id="feed">
+      <tr><td colspan="5" class="empty">Waiting for agent activity… run your agent to see events appear.</td></tr>
+    </tbody>
+  </table>
+
+<script>
+  const PROXY = "http://127.0.0.1:8000";
+  let seenIds = new Set();
+
+  async function refresh() {
+    try {
+      const res = await fetch(PROXY + "/decisions?limit=50");
+      const data = await res.json();
+
+      document.getElementById("total").textContent = data.count ?? 0;
+      document.getElementById("allowed").textContent = data.allowed_count ?? 0;
+      document.getElementById("blocked").textContent = data.rejected_count ?? 0;
+
+      const feed = document.getElementById("feed");
+      const decisions = data.decisions || [];
+
+      if (decisions.length === 0) {
+        feed.innerHTML = '<tr><td colspan="5" class="empty">No activity yet. Run your agent to see events appear.</td></tr>';
+        return;
+      }
+
+      feed.innerHTML = decisions.map(d => {
+        const isNew = !seenIds.has(d.id);
+        const time = new Date(d.decided_at).toLocaleTimeString();
+        const reason = d.decision === "rejected"
+          ? `<span class="reason">${d.policy_name || ""}: ${d.reason || ""}</span>`
+          : `<span class="reason">passed all policies</span>`;
+        return `<tr class="${isNew ? 'new-row' : ''}">
+          <td><span class="badge ${d.decision}">${d.decision}</span></td>
+          <td class="agent">${d.source_agent}</td>
+          <td class="agent">${d.target_agent}</td>
+          <td>${reason}</td>
+          <td class="reason">${time}</td>
+        </tr>`;
+      }).join("");
+
+      decisions.forEach(d => seenIds.add(d.id));
+    } catch (e) {
+      document.getElementById("feed").innerHTML =
+        '<tr><td colspan="5" class="empty">⚠ Cannot reach proxy at ' + PROXY + ' — is it running?</td></tr>';
+    }
+  }
+
+  refresh();
+  setInterval(refresh, 2000);
+</script>
+</body>
+</html>
