@@ -21,7 +21,7 @@ os.environ["GOOGLE_GENAI_USE_VERTEXAI"] = "FALSE"
 
 
 # The local A2A Mesh proxy endpoint (your running main.py server)
-MESH_ENDPOINT = "http://127.0.0.1:8000/events"
+MESH_ENDPOINT = os.getenv("A2A_MESH_PROXY_URL", "http://127.0.0.1:8000") + "/events"
 
 
 def report_to_mesh(source_agent: str, target_agent: str, step: int, payload: dict) -> Optional[dict]:
@@ -38,7 +38,12 @@ def report_to_mesh(source_agent: str, target_agent: str, step: int, payload: dic
         "payload": payload,
     }
     try:
-        resp = requests.post(MESH_ENDPOINT, json=event, timeout=5)
+        resp = requests.post(
+            MESH_ENDPOINT,
+            json=event,
+            headers={"X-API-Key": os.getenv("A2A_MESH_API_KEY", "")},
+            timeout=5,
+        )
         if resp.status_code == 200:
             print(f"   [MESH] captured: {event['transaction_id']}")
             return None  # allowed — let the tool run

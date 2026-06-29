@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Header, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from supabase import create_client, Client
@@ -36,6 +36,23 @@ if not SUPABASE_URL or not SUPABASE_KEY:
     )
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+
+# ---- API key auth ----
+A2A_MESH_API_KEY = os.getenv("A2A_MESH_API_KEY")
+
+if not A2A_MESH_API_KEY:
+    raise RuntimeError(
+        "Missing A2A_MESH_API_KEY. Set it in .env (local) or as an env var (Cloud Run)."
+    )
+
+
+def require_api_key(x_api_key: Optional[str] = Header(default=None)) -> None:
+    """Reject requests without the correct X-API-Key header."""
+    if x_api_key != A2A_MESH_API_KEY:
+        raise HTTPException(
+            status_code=401,
+            detail="Missing or invalid API key. Provide a valid 'X-API-Key' header.",
+        )
 
 
 # ============================================================
@@ -159,9 +176,60 @@ def health_check():
     """Quick health check so you can confirm the server is running."""
     return {"status": "ok", "service": "a2a-mesh-capture", "version": "0.0.1"}
 
+@app.get("/public/stats")
+def public_stats(limit: int = 10):
+    """
+    PUBLIC, no-auth endpoint for the demo dashboard.
+
+    Returns ONLY aggregate counts and a sanitized recent-activity feed.
+    Deliberately excludes: transaction_ids, payloads, tool arguments,
+    and source/target agent identities. Anything sensitive stays behind
+    the auth-gated /decisions and /events endpoints.
+    """
+    try:
+        response = (
+            supabase.table("policy_decisions")
+            .select("decision, policy_name, decided_at, payload")
+            .order("decided_at", desc=True)
+            .limit(200)
+            .execute()
+        )
+    except Exception as e:
+        print(f"  [!] Supabase query failed: {e}")
+        raise HTTPException(status_code=500, detail="Failed to load public stats.")
+
+    rows = response.data or []
+
+    total = len(rows)
+    allowed = sum(1 for d in rows if d.get("decision") == "allowed")
+    blocked = sum(1 for d in rows if d.get("decision") == "rejected")
+
+    # Build a sanitized recent feed: only safe-to-expose fields.
+    recent = []
+    for d in rows[:limit]:
+        # Extract just the tool name from the payload, nothing else.
+        tool = None
+        payload = d.get("payload") or {}
+        if isinstance(payload, dict):
+            tool = payload.get("tool")
+        recent.append({
+            "tool": tool or "unknown",
+            "decision": "allowed" if d.get("decision") == "allowed" else "blocked",
+            "policy": d.get("policy_name"),   # only set on blocks; safe (it's a rule name, not data)
+            "timestamp": d.get("decided_at"),
+        })
+
+    return {
+        "service": "a2a-mesh",
+        "total_decisions": total,
+        "allowed": allowed,
+        "blocked": blocked,
+        "recent": recent,
+    }
+
 
 @app.post("/events")
-def capture_event(event: AgentEvent):
+def capture_event(event: AgentEvent, _: None = Depends(require_api_key)):
     """
     Receives an agent event, prints it to your console, and saves it to Supabase.
     """
@@ -321,7 +389,7 @@ def get_events_by_transaction(transaction_id: str):
     }
 
 @app.get("/events")
-def list_recent_events(limit: int = 50):
+def list_recent_events(limit: int = 50, _: None = Depends(require_api_key)):
     """
     List the most recent captured events (newest first).
     Used by the dashboard to show a live feed.
@@ -343,7 +411,7 @@ def list_recent_events(limit: int = 50):
 
 
 @app.get("/decisions")
-def list_recent_decisions(limit: int = 50):
+def list_recent_decisions(limit: int = 50, _: None = Depends(require_api_key)):
     """
     List the most recent policy decisions (newest first).
     Used by the dashboard to show allowed/blocked activity.

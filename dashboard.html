@@ -23,6 +23,8 @@
     color: var(--text);
     padding: 28px;
     line-height: 1.5;
+    max-width: 1100px;
+    margin: 0 auto;
   }
   .header {
     display: flex;
@@ -44,6 +46,7 @@
     background: var(--green); box-shadow: 0 0 8px var(--green);
     animation: pulse 1.5s infinite;
   }
+  .dot.stale { background: var(--red); box-shadow: 0 0 8px var(--red); animation: none; }
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
   .stats {
     display: grid;
@@ -57,6 +60,7 @@
     border-radius: 12px;
     padding: 18px 20px;
   }
+  .stat.blocked { border-color: rgba(255,87,87,0.35); }
   .stat .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; }
   .stat .value { font-size: 34px; font-weight: 700; margin-top: 6px; }
   .stat.allowed .value { color: var(--green); }
@@ -72,25 +76,31 @@
   td { padding: 12px 14px; font-size: 13px; border-bottom: 1px solid var(--border); }
   tr { transition: background 0.3s; }
   tr.new-row { animation: flash 1.2s ease-out; }
+  tr.blocked-row td { background: rgba(255,87,87,0.04); }
   @keyframes flash { 0% { background: rgba(108,92,231,0.25); } 100% { background: transparent; } }
   .badge {
     display: inline-block; padding: 3px 10px; border-radius: 20px;
     font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.3px;
   }
   .badge.allowed { background: rgba(46,204,113,0.15); color: var(--green); }
-  .badge.rejected { background: rgba(255,87,87,0.15); color: var(--red); }
-  .agent { font-family: "SF Mono", Menlo, monospace; font-size: 12px; }
+  .badge.blocked { background: rgba(255,87,87,0.15); color: var(--red); }
+  .mono { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 12px; }
   .reason { color: var(--muted); font-size: 12px; max-width: 360px; }
   .empty { text-align: center; color: var(--muted); padding: 40px; }
+  .footer {
+    margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--border);
+    color: var(--muted); font-size: 12px; line-height: 1.6;
+  }
+  .footer code { font-family: "SF Mono", Menlo, Consolas, monospace; color: var(--blue); }
 </style>
 </head>
 <body>
   <div class="header">
     <div>
       <div class="title">A2A <span>Mesh</span> — Live Governance</div>
-      <div class="subtitle">Real-time agent traffic, policy enforcement & audit trail</div>
+      <div class="subtitle">Real-time agent traffic, policy enforcement &amp; audit trail</div>
     </div>
-    <div class="status"><span class="dot"></span> Live · auto-refreshing</div>
+    <div class="status"><span class="dot" id="dot"></span> <span id="status-text">Connecting…</span></div>
   </div>
 
   <div class="stats">
@@ -104,62 +114,86 @@
     <thead>
       <tr>
         <th>Decision</th>
-        <th>Source Agent</th>
-        <th>Target</th>
-        <th>Policy / Reason</th>
+        <th>Tool</th>
+        <th>Policy</th>
         <th>Time</th>
       </tr>
     </thead>
     <tbody id="feed">
-      <tr><td colspan="5" class="empty">Waiting for agent activity… run your agent to see events appear.</td></tr>
+      <tr><td colspan="4" class="empty">Loading governance activity…</td></tr>
     </tbody>
   </table>
 
+  <div class="footer">
+    This is a public, read-only view. It shows aggregate decision counts and a sanitized activity feed only.
+    Detailed audit data — full payloads, agent identities, and transaction IDs — is available exclusively through
+    authenticated endpoints (<code>/decisions</code>, <code>/events</code>) that require a valid API key.
+  </div>
+
 <script>
-  const PROXY = "http://127.0.0.1:8000";
-  let seenIds = new Set();
+  // Public, no-auth endpoint. No API key in client code by design.
+  const PROXY = "https://a2a-mesh-proxy-612113801393.us-central1.run.app";
+  let seenKeys = new Set();
+  let firstLoad = true;
+
+  function rowKey(d) {
+    // recent feed has no id; build a stable key from its fields
+    return (d.timestamp || "") + "|" + (d.tool || "") + "|" + (d.decision || "");
+  }
+
+  function setStatus(ok, text) {
+    const dot = document.getElementById("dot");
+    document.getElementById("status-text").textContent = text;
+    dot.classList.toggle("stale", !ok);
+  }
 
   async function refresh() {
     try {
-      const res = await fetch(PROXY + "/decisions?limit=50");
+      const res = await fetch(PROXY + "/public/stats");
+      if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
 
-      document.getElementById("total").textContent = data.count ?? 0;
-      document.getElementById("allowed").textContent = data.allowed_count ?? 0;
-      document.getElementById("blocked").textContent = data.rejected_count ?? 0;
+      document.getElementById("total").textContent = data.total_decisions ?? 0;
+      document.getElementById("allowed").textContent = data.allowed ?? 0;
+      document.getElementById("blocked").textContent = data.blocked ?? 0;
 
       const feed = document.getElementById("feed");
-      const decisions = data.decisions || [];
+      const recent = data.recent || [];
 
-      if (decisions.length === 0) {
-        feed.innerHTML = '<tr><td colspan="5" class="empty">No activity yet. Run your agent to see events appear.</td></tr>';
-        return;
+      if (recent.length === 0) {
+        feed.innerHTML = '<tr><td colspan="4" class="empty">No activity yet. Run an agent to generate governance decisions.</td></tr>';
+      } else {
+        feed.innerHTML = recent.map(d => {
+          const key = rowKey(d);
+          const isNew = !firstLoad && !seenKeys.has(key);
+          const blocked = d.decision === "blocked";
+          const time = d.timestamp ? new Date(d.timestamp).toLocaleString() : "—";
+          const policy = blocked
+            ? `<span class="reason mono">${d.policy || "policy"}</span>`
+            : `<span class="reason">passed all policies</span>`;
+          return `<tr class="${isNew ? 'new-row ' : ''}${blocked ? 'blocked-row' : ''}">
+            <td><span class="badge ${d.decision}">${d.decision}</span></td>
+            <td class="mono">${d.tool || "—"}</td>
+            <td>${policy}</td>
+            <td class="reason">${time}</td>
+          </tr>`;
+        }).join("");
+        recent.forEach(d => seenKeys.add(rowKey(d)));
       }
 
-      feed.innerHTML = decisions.map(d => {
-        const isNew = !seenIds.has(d.id);
-        const time = new Date(d.decided_at).toLocaleTimeString();
-        const reason = d.decision === "rejected"
-          ? `<span class="reason">${d.policy_name || ""}: ${d.reason || ""}</span>`
-          : `<span class="reason">passed all policies</span>`;
-        return `<tr class="${isNew ? 'new-row' : ''}">
-          <td><span class="badge ${d.decision}">${d.decision}</span></td>
-          <td class="agent">${d.source_agent}</td>
-          <td class="agent">${d.target_agent}</td>
-          <td>${reason}</td>
-          <td class="reason">${time}</td>
-        </tr>`;
-      }).join("");
-
-      decisions.forEach(d => seenIds.add(d.id));
+      firstLoad = false;
+      setStatus(true, "Live · auto-refreshing");
     } catch (e) {
-      document.getElementById("feed").innerHTML =
-        '<tr><td colspan="5" class="empty">⚠ Cannot reach proxy at ' + PROXY + ' — is it running?</td></tr>';
+      setStatus(false, "Cannot reach service");
+      if (firstLoad) {
+        document.getElementById("feed").innerHTML =
+          '<tr><td colspan="4" class="empty">Cannot reach the governance service. It may be starting up — this view retries automatically.</td></tr>';
+      }
     }
   }
 
   refresh();
-  setInterval(refresh, 2000);
+  setInterval(refresh, 3000);
 </script>
 </body>
 </html>

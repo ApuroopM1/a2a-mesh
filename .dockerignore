@@ -1,0 +1,11 @@
+.env
+env.yaml
+.venv/
+__pycache__/
+*.pyc
+.git/
+.gitignore
+agent.py
+test_agent.py
+dashboard.html
+README.md
