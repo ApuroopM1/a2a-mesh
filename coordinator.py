@@ -18,15 +18,20 @@ from pydantic import BaseModel
 import ledger
 from ledger import app, get_events, append_event, get_latest_state, EventType
 
+# Integration: the coordinator uses the policy engine to gate steps.
+import policy_engine
+
 
 # ------------------------------------------------------------------
-# Two new event types (the ledger keeps its original five).
+# New event types (the ledger keeps its original five).
 # We register them on the ledger's EventType so append_event accepts them.
 # ------------------------------------------------------------------
 class CompEventType(str, Enum):
     CompensationsRegistered = "CompensationsRegistered"
     CompensationFired       = "CompensationFired"
     WorkflowCompensated     = "WorkflowCompensated"
+    PolicyChecked           = "PolicyChecked"    # a step passed policy
+    PolicyBlocked           = "PolicyBlocked"    # a step was blocked by policy
 
 
 # ------------------------------------------------------------------
@@ -153,6 +158,66 @@ def post_register(body: CompMapIn):
 def post_compensate(execution_id: str):
     """Manually trigger compensation for an execution."""
     return compensate(execution_id)
+
+
+# ---- INTEGRATION: policy management on the coordinator's app ----
+# The policy engine's own endpoints live on its separate app; the coordinator
+# runs the ledger's app. So we expose policy publish/list here, on THIS app, so
+# `coordinator:app` is a single unified surface: policy + coordination + ledger.
+@app.post("/policy")
+def post_policy(policy: policy_engine.Policy):
+    """Publish a versioned policy (authoring), exposed through the coordinator."""
+    p = policy_engine.publish_policy(policy)
+    return {"published": p.policy_id, "version": p.version, "rules": len(p.rules)}
+
+
+@app.get("/policy/{policy_id}")
+def get_policy(policy_id: str):
+    return policy_engine.latest_policy(policy_id)
+
+
+# ---- INTEGRATION: policy-gated step ----
+# This is the heart of the integration. Before a step runs, the coordinator asks
+# the policy engine whether it's allowed. If blocked, the step never executes:
+# a PolicyBlocked event is recorded and the caller is told. If allowed, a
+# PolicyChecked event is recorded and the step proceeds (AgentStarted).
+class StepIn(BaseModel):
+    execution_id: str
+    workflow_id: str
+    agent_id: str
+    policy_id: str
+    payload: dict[str, Any] = {}
+
+
+@app.post("/step")
+def post_step(body: StepIn):
+    """Run a step through policy enforcement, then start it if allowed."""
+    decision = policy_engine.check_step(
+        policy_id=body.policy_id, agent_id=body.agent_id, payload=body.payload)
+    if not decision["allowed"]:
+        # blocked: record it, do NOT start the agent
+        append_event(
+            execution_id=body.execution_id, workflow_id=body.workflow_id,
+            event_type=CompEventType.PolicyBlocked.value, agent_id=body.agent_id,
+            payload={"policy_id": decision["policy_id"],
+                     "policy_version": decision["policy_version"],
+                     "fired_rule": decision["fired_rule"], "reason": decision["reason"]})
+        return {"allowed": False, "agent_id": body.agent_id,
+                "fired_rule": decision["fired_rule"], "reason": decision["reason"],
+                "action": "step blocked — agent not started"}
+
+    # allowed: record the policy pass, then start the agent
+    append_event(
+        execution_id=body.execution_id, workflow_id=body.workflow_id,
+        event_type=CompEventType.PolicyChecked.value, agent_id=body.agent_id,
+        payload={"policy_id": decision["policy_id"],
+                 "policy_version": decision["policy_version"],
+                 "enforced": decision["enforced"], "reason": decision["reason"]})
+    append_event(
+        execution_id=body.execution_id, workflow_id=body.workflow_id,
+        event_type=EventType.AgentStarted, agent_id=body.agent_id, payload=body.payload)
+    return {"allowed": True, "agent_id": body.agent_id,
+            "reason": decision["reason"], "action": "policy passed — agent started"}
 
 
 # ---- Auto-trigger: replace the ledger's /event so an AgentFailed rolls back ----

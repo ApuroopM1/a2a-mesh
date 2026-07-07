@@ -243,10 +243,33 @@ def shadow_eval(proposed: Policy, limit: int = 10000) -> dict[str, Any]:
     }
 
 
+# ------------------------------------------------------------------
+# INTEGRATION ADAPTER — the one function the coordinator calls.
+# Translates a coordinator "step" (an agent + its payload) into a policy
+# evaluation, and returns a plain dict the coordinator can act on and
+# write to the ledger. This is the bridge between the enforcement world
+# (calls) and the coordination world (steps).
+# ------------------------------------------------------------------
+def check_step(policy_id: str, agent_id: str, target_agent: str = "downstream",
+               payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Return {allowed, enforced, fired_rule, reason, policy_id, policy_version}.
+    If the policy_id is unknown, allow by default (no policy => no gate) but say so."""
+    versions = _POLICIES.get(policy_id)
+    if not versions:
+        return {"allowed": True, "enforced": False, "fired_rule": None,
+                "reason": f"no policy '{policy_id}' — allowed by default",
+                "policy_id": policy_id, "policy_version": None}
+    policy = versions[max(versions)]
+    ctx = CallContext(source_agent=agent_id, target_agent=target_agent, payload=payload or {})
+    d = evaluate(policy, ctx, record=True)
+    return {"allowed": d.allowed, "enforced": d.enforced, "fired_rule": d.fired_rule,
+            "reason": d.reason, "policy_id": d.policy_id, "policy_version": d.policy_version}
+
+
 # ================================================================
 # API
 # ================================================================
-app = FastAPI(title="A2A Mesh — Policy Engine", version="1.0.0")
+app = FastAPI(title="A2A Mesh — Policy Engine", version="1.1.0")
 
 
 @app.post("/policy")
