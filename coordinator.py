@@ -10,6 +10,7 @@
 from enum import Enum
 from typing import Any, Optional
 
+import httpx
 from fastapi import HTTPException
 from pydantic import BaseModel
 
@@ -81,20 +82,38 @@ def compensate(execution_id: str) -> dict[str, Any]:
     ]
 
     # Fire compensations in REVERSE order — last done, first undone.
+    # B1: actually CALL each agent's undo endpoint over HTTP, so compensation
+    # visibly reverses real state instead of only logging.
     fired = []
     for agent in reversed(completed_agents):
-        undo_action = comp_map.get(agent, f"undo_{agent}")  # fallback name if unmapped
-        # In this minimal coordinator the "undo" is recorded, not executed against
-        # a real system — that's the mock the sandbox demo runs on. A real
-        # deployment would invoke undo_action here and require it to be idempotent.
+        target = comp_map.get(agent, {})
+        undo_url = target.get("undo_url") if isinstance(target, dict) else None
+        undo_action = target.get("undo_action", f"undo_{agent}") if isinstance(target, dict) else str(target)
+
+        result_state = None
+        call_ok = None
+        if undo_url:
+            try:
+                resp = httpx.post(undo_url, json={}, timeout=5.0)
+                resp.raise_for_status()
+                body = resp.json()
+                result_state = body.get("state")
+                undo_action = body.get("action", undo_action)
+                call_ok = True
+            except Exception as e:
+                call_ok = False
+                result_state = {"error": str(e)}
+
         append_event(
             execution_id=execution_id,
             workflow_id=workflow_id,
             event_type=CompEventType.CompensationFired.value,
             agent_id=agent,
-            payload={"undo_action": undo_action},
+            payload={"undo_action": undo_action, "undo_url": undo_url,
+                     "called": call_ok, "resulting_state": result_state},
         )
-        fired.append({"agent": agent, "undo_action": undo_action})
+        fired.append({"agent": agent, "undo_action": undo_action,
+                      "called": call_ok, "resulting_state": result_state})
 
     # Close the execution as compensated.
     append_event(
@@ -119,7 +138,9 @@ def compensate(execution_id: str) -> dict[str, Any]:
 class CompMapIn(BaseModel):
     execution_id: str
     workflow_id: str
-    compensation_map: dict[str, str]
+    # Each agent maps to { "undo_url": "...", "undo_action": "..." }.
+    # Plain-string values are still accepted (action name only, no HTTP call).
+    compensation_map: dict[str, Any]
 
 
 @app.post("/compensations")
