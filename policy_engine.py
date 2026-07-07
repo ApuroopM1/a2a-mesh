@@ -50,6 +50,7 @@ class Policy(BaseModel):
     policy_id: str
     version: int = 1
     fail_mode: FailMode = FailMode.closed
+    shadow: bool = False          # shadow mode: evaluate + record, never block
     rules: list[Rule] = Field(default_factory=list)
 
 
@@ -67,7 +68,9 @@ class CallContext(BaseModel):
 # which policy version and fail mode.
 # ------------------------------------------------------------------
 class Decision(BaseModel):
-    allowed: bool
+    allowed: bool                      # what the policy decided
+    enforced: bool = True              # whether it was actually enforced (False in shadow)
+    shadow: bool = False               # was this a shadow evaluation
     policy_id: str
     policy_version: int
     fail_mode: str
@@ -97,6 +100,35 @@ def latest_policy(policy_id: str) -> Policy:
     if not versions:
         raise HTTPException(status_code=404, detail=f"No policy '{policy_id}'")
     return versions[max(versions)]
+
+
+# ------------------------------------------------------------------
+# DECISION STORE — the queryable history of every evaluated call.
+# This is what makes shadow-eval possible (replay a proposed policy
+# against real past calls) and is the first piece of the Replay layer:
+# each record keeps the full call context, so any policy can be re-run
+# against it deterministically.
+# ------------------------------------------------------------------
+class StoredCall(BaseModel):
+    seq: int
+    source_agent: str
+    target_agent: str
+    payload: dict[str, Any]
+    decision: Decision
+
+
+_DECISIONS: list[StoredCall] = []
+
+
+def record_call(ctx: CallContext, decision: Decision) -> StoredCall:
+    rec = StoredCall(seq=len(_DECISIONS) + 1, source_agent=ctx.source_agent,
+                     target_agent=ctx.target_agent, payload=ctx.payload, decision=decision)
+    _DECISIONS.append(rec)
+    return rec
+
+
+def recent_calls(limit: int = 10000) -> list[StoredCall]:
+    return _DECISIONS[-limit:]
 
 
 # ------------------------------------------------------------------
@@ -142,9 +174,9 @@ def _eval_rule(rule: Rule, ctx: CallContext) -> tuple[Optional[bool], str]:
     return None, "unknown rule type"
 
 
-def evaluate(policy: Policy, ctx: CallContext) -> Decision:
-    """Evaluate all rules in order; first BLOCK wins. Unevaluatable rules
-    resolve per the policy's fail mode."""
+def _raw_decision(policy: Policy, ctx: CallContext) -> Decision:
+    """Pure evaluation: what would this policy decide? No shadow logic, no recording.
+    Used both for live evaluation and for shadow-eval against historical calls."""
     for rule in policy.rules:
         blocked, reason = _eval_rule(rule, ctx)
         if blocked is True:
@@ -152,7 +184,6 @@ def evaluate(policy: Policy, ctx: CallContext) -> Decision:
                 policy_version=policy.version, fail_mode=policy.fail_mode.value,
                 fired_rule=rule.name, reason=reason)
         if blocked is None:
-            # cannot evaluate -> fail mode decides
             if policy.fail_mode == FailMode.closed:
                 return Decision(allowed=False, policy_id=policy.policy_id,
                     policy_version=policy.version, fail_mode="closed",
@@ -161,6 +192,55 @@ def evaluate(policy: Policy, ctx: CallContext) -> Decision:
     return Decision(allowed=True, policy_id=policy.policy_id,
         policy_version=policy.version, fail_mode=policy.fail_mode.value,
         reason="all rules passed")
+
+
+def evaluate(policy: Policy, ctx: CallContext, record: bool = True) -> Decision:
+    """Evaluate a call against a policy.
+
+    - Normal mode: the decision is enforced (allowed True/False is authoritative).
+    - Shadow mode: the policy still evaluates, but the call is ALWAYS allowed to
+      proceed (enforced=False). The would-be decision is recorded so an operator
+      can see what the policy WOULD have done on real traffic before promoting it.
+    Every evaluated call is written to the decision store (unless record=False).
+    """
+    decision = _raw_decision(policy, ctx)
+    decision.shadow = policy.shadow
+    if policy.shadow:
+        # shadow: record what we'd do, but do not enforce -> call proceeds
+        decision.enforced = False
+        would_have = decision.allowed
+        decision.allowed = True  # actual effect: allowed through
+        decision.reason = f"[shadow] would {'ALLOW' if would_have else 'BLOCK'}: {decision.reason}"
+    else:
+        decision.enforced = True
+    if record:
+        record_call(ctx, decision)
+    return decision
+
+
+# ------------------------------------------------------------------
+# SHADOW-EVAL — replay a PROPOSED policy against the stored history of
+# real calls, and report what it WOULD have blocked, before enforcing it.
+# This is the safe-rollout tool, and it works precisely because the
+# decision store kept the full call context of every past call.
+# ------------------------------------------------------------------
+def shadow_eval(proposed: Policy, limit: int = 10000) -> dict[str, Any]:
+    history = recent_calls(limit)
+    would_block = []
+    for rec in history:
+        ctx = CallContext(source_agent=rec.source_agent,
+                          target_agent=rec.target_agent, payload=rec.payload)
+        d = _raw_decision(proposed, ctx)   # pure eval, no shadow, no record
+        if not d.allowed:
+            would_block.append({"seq": rec.seq, "source_agent": rec.source_agent,
+                                 "fired_rule": d.fired_rule, "reason": d.reason})
+    return {
+        "proposed_policy": proposed.policy_id,
+        "proposed_version": proposed.version,
+        "calls_evaluated": len(history),
+        "would_block_count": len(would_block),
+        "would_block": would_block,
+    }
 
 
 # ================================================================
@@ -199,7 +279,22 @@ def post_evaluate(body: EvaluateIn):
     return decision.model_dump()
 
 
+@app.get("/decisions")
+def get_decisions(limit: int = 100):
+    """The recorded history of evaluated calls (the decision store)."""
+    calls = recent_calls(limit)
+    return {"count": len(calls), "decisions": [c.model_dump() for c in calls]}
+
+
+@app.post("/shadow-eval")
+def post_shadow_eval(proposed: Policy, limit: int = 10000):
+    """Replay a PROPOSED policy against the stored call history and report what
+    it would have blocked — before you enforce it. The safe-rollout tool."""
+    return shadow_eval(proposed, limit)
+
+
 @app.get("/")
 def health():
-    return {"status": "ok", "service": "a2a-mesh-policy-engine", "version": "1.0.0",
-            "policies": {pid: sorted(v.keys()) for pid, v in _POLICIES.items()}}
+    return {"status": "ok", "service": "a2a-mesh-policy-engine", "version": "1.1.0",
+            "policies": {pid: sorted(v.keys()) for pid, v in _POLICIES.items()},
+            "decisions_recorded": len(_DECISIONS)}
