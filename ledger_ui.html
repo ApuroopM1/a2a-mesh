@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>A2A Mesh — Execution Ledger</title>
+<style>
+  :root {
+    --bg: #0b0e14; --panel: #141925; --border: #232a3a;
+    --text: #e4e8f1; --muted: #8a93a6;
+    --green: #2ecc71; --red: #ff5757; --blue: #4a9eff; --accent: #6c5ce7; --amber: #e6b450;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--text); padding: 28px;
+    max-width: 780px; margin: 0 auto; line-height: 1.5;
+  }
+  .title { font-size: 22px; font-weight: 700; letter-spacing: -0.3px; }
+  .title span { color: var(--accent); }
+  .subtitle { color: var(--muted); font-size: 13px; margin-top: 2px; margin-bottom: 24px; }
+
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; margin-bottom: 16px; }
+  .card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); margin-bottom: 12px; }
+
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  input, button, select {
+    font-family: inherit; font-size: 14px; border-radius: 8px; border: 1px solid var(--border);
+    background: #0e131d; color: var(--text); padding: 9px 12px;
+  }
+  input { flex: 1; min-width: 160px; }
+  button { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; cursor: pointer; }
+  button.secondary { background: transparent; color: var(--text); }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  .mono { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 12px; color: var(--blue); }
+
+  /* the flow spine: Workflow -> Execution -> Timeline -> Status */
+  .spine { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; margin-bottom: 18px; flex-wrap: wrap; }
+  .spine .step { padding: 4px 10px; border: 1px solid var(--border); border-radius: 20px; }
+  .spine .step.active { color: var(--text); border-color: var(--accent); }
+  .spine .arrow { color: var(--border); }
+
+  /* timeline */
+  .timeline { list-style: none; }
+  .timeline li { display: flex; gap: 14px; padding: 10px 0; border-bottom: 1px solid var(--border); align-items: baseline; }
+  .timeline li:last-child { border-bottom: none; }
+  .t-time { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 12px; color: var(--muted); white-space: nowrap; min-width: 66px; }
+  .t-event { font-weight: 600; font-size: 13px; }
+  .t-agent { color: var(--muted); font-size: 13px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; align-self: center; }
+  .ev-WorkflowStarted .dot, .ev-WorkflowStarted .t-event { color: var(--blue); }
+  .ev-WorkflowStarted .dot { background: var(--blue); }
+  .ev-AgentStarted .dot { background: var(--amber); }
+  .ev-AgentCompleted .dot { background: var(--green); }
+  .ev-AgentCompleted .t-event { color: var(--green); }
+  .ev-AgentFailed .dot { background: var(--red); }
+  .ev-AgentFailed .t-event { color: var(--red); }
+  .ev-WorkflowCompleted .dot { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .ev-WorkflowCompleted .t-event { color: var(--green); }
+
+  .status-badge { display: inline-block; padding: 4px 12px; border-radius: 20px; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.3px; }
+  .status-running { background: rgba(230,180,80,0.15); color: var(--amber); }
+  .status-completed { background: rgba(46,204,113,0.15); color: var(--green); }
+  .status-failed { background: rgba(255,87,87,0.15); color: var(--red); }
+  .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 8px; }
+  label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 6px; }
+</style>
+</head>
+<body>
+  <div class="title">A2A <span>Mesh</span> — Execution Ledger</div>
+  <div class="subtitle">Workflow → Execution → Timeline → Status</div>
+
+  <div class="spine">
+    <span class="step" id="s-workflow">Workflow</span><span class="arrow">→</span>
+    <span class="step" id="s-execution">Execution</span><span class="arrow">→</span>
+    <span class="step" id="s-timeline">Timeline</span><span class="arrow">→</span>
+    <span class="step" id="s-status">Status</span>
+  </div>
+
+  <!-- WORKFLOW -->
+  <div class="card">
+    <h2>1 · Workflow</h2>
+    <div class="row">
+      <input id="wf-name" placeholder="Workflow name (e.g. procurement_onboarding)">
+      <button onclick="createWorkflow()">Create workflow</button>
+    </div>
+    <div class="hint" id="wf-out"></div>
+  </div>
+
+  <!-- EXECUTION -->
+  <div class="card">
+    <h2>2 · Execution</h2>
+    <div class="row">
+      <input id="exec-wf" placeholder="workflow_id">
+      <button onclick="startExecution()">Start execution</button>
+    </div>
+    <div class="hint" id="exec-out"></div>
+  </div>
+
+  <!-- APPEND EVENT (minimal control to record agent activity) -->
+  <div class="card">
+    <h2>Append event</h2>
+    <div class="row" style="margin-bottom:10px;">
+      <select id="ev-type">
+        <option>AgentStarted</option>
+        <option>AgentCompleted</option>
+        <option>AgentFailed</option>
+        <option>WorkflowCompleted</option>
+      </select>
+      <input id="ev-agent" placeholder="agent_id (e.g. AgentA)">
+      <button class="secondary" onclick="appendEvent()">Append</button>
+    </div>
+    <div class="hint" id="ev-out"></div>
+  </div>
+
+  <!-- TIMELINE + STATUS -->
+  <div class="card">
+    <h2>3 · Timeline &nbsp;·&nbsp; 4 · Status</h2>
+    <div class="row" style="margin-bottom:14px;">
+      <input id="tl-exec" placeholder="execution_id">
+      <button onclick="loadTimeline()">Load timeline</button>
+      <span id="status-slot"></span>
+    </div>
+    <ul class="timeline" id="timeline"><li class="empty">No execution loaded. Create a workflow, start an execution, then load its timeline.</li></ul>
+  </div>
+
+<script>
+  // Point at the ledger backend. Local by default; change to the deployed URL.
+  const API = "http://127.0.0.1:8100";
+
+  const $ = (id) => document.getElementById(id);
+  function activate(step) { ["workflow","execution","timeline","status"].forEach(s => $("s-"+s).classList.toggle("active", s===step)); }
+  function fmtTime(iso) { try { return new Date(iso).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'}); } catch { return iso; } }
+
+  async function createWorkflow() {
+    const name = $("wf-name").value.trim();
+    if (!name) { $("wf-out").textContent = "Enter a workflow name first."; return; }
+    try {
+      const r = await fetch(API + "/workflow", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ name }) });
+      const d = await r.json();
+      $("wf-out").innerHTML = 'Created — workflow_id: <span class="mono">' + d.workflow_id + '</span>';
+      $("exec-wf").value = d.workflow_id;
+      activate("workflow");
+    } catch (e) { $("wf-out").textContent = "Cannot reach the ledger service. Is it running?"; }
+  }
+
+  async function startExecution() {
+    const workflow_id = $("exec-wf").value.trim();
+    if (!workflow_id) { $("exec-out").textContent = "Enter a workflow_id first."; return; }
+    try {
+      const r = await fetch(API + "/execute", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ workflow_id }) });
+      const d = await r.json();
+      $("exec-out").innerHTML = 'Started — execution_id: <span class="mono">' + d.execution_id + '</span>';
+      $("tl-exec").value = d.execution_id;
+      activate("execution");
+      loadTimeline();
+    } catch (e) { $("exec-out").textContent = "Cannot reach the ledger service."; }
+  }
+
+  async function appendEvent() {
+    const execution_id = $("tl-exec").value.trim() || $("exec-out").textContent.match(/[0-9a-f-]{36}/)?.[0];
+    const workflow_id = $("exec-wf").value.trim();
+    const event_type = $("ev-type").value;
+    const agent_id = $("ev-agent").value.trim() || null;
+    if (!execution_id || !workflow_id) { $("ev-out").textContent = "Start an execution first."; return; }
+    try {
+      const r = await fetch(API + "/event", { method:"POST", headers:{"Content-Type":"application/json"},
+        body: JSON.stringify({ execution_id, workflow_id, event_type, agent_id }) });
+      const d = await r.json();
+      $("ev-out").innerHTML = 'Appended <span class="mono">' + d.event_type + '</span>';
+      loadTimeline();
+    } catch (e) { $("ev-out").textContent = "Cannot reach the ledger service."; }
+  }
+
+  async function loadTimeline() {
+    const id = $("tl-exec").value.trim();
+    if (!id) return;
+    try {
+      const [tlRes, exRes] = await Promise.all([
+        fetch(API + "/timeline/" + id),
+        fetch(API + "/execution/" + id),
+      ]);
+      if (!tlRes.ok) { $("timeline").innerHTML = '<li class="empty">No execution with that id.</li>'; $("status-slot").innerHTML=""; return; }
+      const tl = await tlRes.json();
+      const ex = await exRes.json();
+
+      const rows = (tl.timeline || []).map(e =>
+        `<li class="ev-${e.event}">
+           <span class="dot"></span>
+           <span class="t-time">${fmtTime(e.time)}</span>
+           <span class="t-event">${e.event}</span>
+           <span class="t-agent">${e.agent ? '· ' + e.agent : ''}</span>
+         </li>`).join("");
+      $("timeline").innerHTML = rows || '<li class="empty">No events yet.</li>';
+
+      $("status-slot").innerHTML = '<span class="status-badge status-' + ex.status + '">' + ex.status + '</span>';
+      activate("status");
+    } catch (e) {
+      $("timeline").innerHTML = '<li class="empty">Cannot reach the ledger service.</li>';
+    }
+  }
+</script>
+</body>
+</html>
