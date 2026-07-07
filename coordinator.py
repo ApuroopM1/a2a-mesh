@@ -1,0 +1,167 @@
+# coordinator.py
+# A2A Mesh — Compensation Coordinator
+# Sits ON TOP of the execution ledger. When an agent fails, it undoes the
+# completed steps in reverse order and records the rollback in the ledger.
+#
+# Two operations. Two new event types. One API. Zero new tables.
+# It reuses the ledger for everything: it reads completed steps FROM the
+# ledger and writes compensation events BACK to the ledger.
+
+from enum import Enum
+from typing import Any, Optional
+
+from fastapi import HTTPException
+from pydantic import BaseModel
+
+# Reuse the running ledger — same app, same Supabase, same table.
+import ledger
+from ledger import app, get_events, append_event, get_latest_state, EventType
+
+
+# ------------------------------------------------------------------
+# Two new event types (the ledger keeps its original five).
+# We register them on the ledger's EventType so append_event accepts them.
+# ------------------------------------------------------------------
+class CompEventType(str, Enum):
+    CompensationsRegistered = "CompensationsRegistered"
+    CompensationFired       = "CompensationFired"
+    WorkflowCompensated     = "WorkflowCompensated"
+
+
+# ------------------------------------------------------------------
+# The compensation map: what "undo" means for each agent.
+# Stored on the WorkflowStarted event's payload — so we add NO new table.
+#   { "AgentA": "releaseInventory", "AgentB": "voidContract", ... }
+# ------------------------------------------------------------------
+def register_compensations(execution_id: str, workflow_id: str, comp_map: dict[str, str]) -> dict:
+    """Record the compensation map for an execution. Stored as an event so it
+    lives in the same ledger and is itself auditable."""
+    append_event(
+        execution_id=execution_id,
+        workflow_id=workflow_id,
+        event_type=CompEventType.CompensationsRegistered.value,
+        agent_id=None,
+        payload={"compensation_map": comp_map, "kind": "compensation_registration"},
+    )
+    return {"registered": comp_map, "execution_id": execution_id}
+
+
+def _load_comp_map(execution_id: str) -> dict[str, str]:
+    """Recover the compensation map from the ledger."""
+    for e in get_events(execution_id):
+        payload = e.payload or {}
+        if payload.get("kind") == "compensation_registration":
+            return payload.get("compensation_map", {})
+    return {}
+
+
+# ------------------------------------------------------------------
+# THE CORE OPERATION
+# ------------------------------------------------------------------
+def compensate(execution_id: str) -> dict[str, Any]:
+    """Undo completed steps in reverse order.
+
+    1. Read the timeline from the ledger.
+    2. Find every AgentCompleted step.
+    3. For each, in REVERSE order, fire its registered compensation.
+    4. Record a CompensationFired event per undo (into the ledger).
+    5. Close the execution as WorkflowCompensated.
+    """
+    events = get_events(execution_id)
+    if not events:
+        raise HTTPException(status_code=404, detail=f"No execution '{execution_id}'")
+
+    workflow_id = events[0].workflow_id
+    comp_map = _load_comp_map(execution_id)
+
+    # Completed steps, in the order they completed.
+    completed_agents = [
+        e.agent_id for e in events
+        if e.event_type == EventType.AgentCompleted and e.agent_id
+    ]
+
+    # Fire compensations in REVERSE order — last done, first undone.
+    fired = []
+    for agent in reversed(completed_agents):
+        undo_action = comp_map.get(agent, f"undo_{agent}")  # fallback name if unmapped
+        # In this minimal coordinator the "undo" is recorded, not executed against
+        # a real system — that's the mock the sandbox demo runs on. A real
+        # deployment would invoke undo_action here and require it to be idempotent.
+        append_event(
+            execution_id=execution_id,
+            workflow_id=workflow_id,
+            event_type=CompEventType.CompensationFired.value,
+            agent_id=agent,
+            payload={"undo_action": undo_action},
+        )
+        fired.append({"agent": agent, "undo_action": undo_action})
+
+    # Close the execution as compensated.
+    append_event(
+        execution_id=execution_id,
+        workflow_id=workflow_id,
+        event_type=CompEventType.WorkflowCompensated.value,
+        agent_id=None,
+        payload={"compensated_steps": len(fired)},
+    )
+
+    return {
+        "execution_id": execution_id,
+        "status": "compensated",
+        "compensations_fired": fired,     # already in reverse (undo) order
+        "count": len(fired),
+    }
+
+
+# ================================================================
+# API — one new endpoint, plus auto-trigger on AgentFailed
+# ================================================================
+class CompMapIn(BaseModel):
+    execution_id: str
+    workflow_id: str
+    compensation_map: dict[str, str]
+
+
+@app.post("/compensations")
+def post_register(body: CompMapIn):
+    """Register the compensation map for an execution."""
+    return register_compensations(body.execution_id, body.workflow_id, body.compensation_map)
+
+
+@app.post("/compensate/{execution_id}")
+def post_compensate(execution_id: str):
+    """Manually trigger compensation for an execution."""
+    return compensate(execution_id)
+
+
+# ---- Auto-trigger: replace the ledger's /event so an AgentFailed rolls back ----
+# The ledger registers POST /event first (on import). FastAPI matches the FIRST
+# matching route, so we must REMOVE the ledger's /event before registering ours,
+# or the auto-compensation wrapper never runs.
+from ledger import EventIn, post_event as _ledger_post_event  # noqa: E402
+
+# Drop the ledger's original POST /event route.
+app.router.routes = [
+    r for r in app.router.routes
+    if not (getattr(r, "path", None) == "/event" and "POST" in getattr(r, "methods", set()))
+]
+
+
+@app.post("/event")
+def post_event_with_autocompensate(body: EventIn):
+    """Append an event; if it is AgentFailed, automatically compensate."""
+    result = _ledger_post_event(body)
+    if body.event_type == EventType.AgentFailed:
+        comp = compensate(body.execution_id)
+        result["auto_compensation"] = comp
+    return result
+
+
+@app.get("/coordinator")
+def coordinator_health():
+    return {
+        "status": "ok",
+        "service": "a2a-mesh-compensation-coordinator",
+        "sits_on": "execution-ledger",
+        "version": "1.0.0",
+    }

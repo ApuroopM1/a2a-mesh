@@ -61,7 +61,11 @@ class ExecutionEvent(BaseModel):
     execution_id: str
     workflow_id: str
     agent_id: Optional[str] = None
-    event_type: EventType
+    # Stored as a plain string: the ledger faithfully records whatever event
+    # type was written, including types added by layers built on top of it
+    # (e.g. the compensation coordinator's CompensationFired). The five core
+    # types live in EventType; extensions register their own.
+    event_type: str
     payload: dict[str, Any] = Field(default_factory=dict)
     created_at: str
 
@@ -131,10 +135,16 @@ def get_latest_state(execution_id: str) -> dict[str, Any]:
     if not events:
         raise HTTPException(status_code=404, detail=f"No execution '{execution_id}'")
     last = events[-1]
-    terminal = last.event_type in (EventType.WorkflowCompleted, EventType.AgentFailed)
-    if last.event_type == EventType.WorkflowCompleted:
+    et = last.event_type
+    # Terminal states include the coordinator's WorkflowCompensated (added by
+    # the layer on top of the ledger). Compared as strings so the ledger needs
+    # no dependency on the coordinator.
+    terminal = et in ("WorkflowCompleted", "AgentFailed", "WorkflowCompensated")
+    if et == "WorkflowCompleted":
         status = "completed"
-    elif last.event_type == EventType.AgentFailed:
+    elif et == "WorkflowCompensated":
+        status = "compensated"
+    elif et == "AgentFailed":
         status = "failed"
     else:
         status = "running"
