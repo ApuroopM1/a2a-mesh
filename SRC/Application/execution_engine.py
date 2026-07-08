@@ -1,4 +1,4 @@
-# coordinator.py
+# SRC/Application/execution_engine.py  (was coordinator.py)
 # A2A Mesh — Compensation Coordinator
 # Sits ON TOP of the execution ledger. When an agent fails, it undoes the
 # completed steps in reverse order and records the rollback in the ledger.
@@ -15,11 +15,13 @@ from fastapi import HTTPException
 from pydantic import BaseModel
 
 # Reuse the running ledger — same app, same Supabase, same table.
-import ledger
-from ledger import app, get_events, append_event, get_latest_state, EventType
+# (SRC package structure: ledger lives at SRC/Application/execution_ledger.py)
+import SRC.Application.execution_ledger as ledger
+from SRC.Application.execution_ledger import app, get_events, append_event, get_latest_state, EventType
 
 # Integration: the coordinator uses the policy engine to gate steps.
-import policy_engine
+# (policy engine lives at SRC/Application/policy_service.py)
+import SRC.Application.policy_service as policy_engine
 
 
 # ------------------------------------------------------------------
@@ -224,7 +226,7 @@ def post_step(body: StepIn):
 # The ledger registers POST /event first (on import). FastAPI matches the FIRST
 # matching route, so we must REMOVE the ledger's /event before registering ours,
 # or the auto-compensation wrapper never runs.
-from ledger import EventIn, post_event as _ledger_post_event  # noqa: E402
+from SRC.Application.execution_ledger import EventIn, post_event as _ledger_post_event  # noqa: E402
 
 # Drop the ledger's original POST /event route.
 app.router.routes = [

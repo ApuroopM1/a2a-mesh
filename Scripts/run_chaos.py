@@ -1,18 +1,23 @@
-# run_chaos.py
+# run_chaos.py  (Scripts/run_chaos.py)
 # One-command chaos test. Starts the coordinator + mock services in-process,
 # then runs the chaos testbed against them. No separate terminals needed.
 #
-#   py run_chaos.py          # 50 workflows
-#   py run_chaos.py 200      # 200 workflows
+#   py Scripts/run_chaos.py          # 50 workflows
+#   py Scripts/run_chaos.py 200      # 200 workflows
 
-import sys, threading, time
+# --- path bootstrap: add the project root so root-level modules import ---
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import threading, time
 import uvicorn
 
 def _run(app, port):
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="error")
 
 def main():
-    import coordinator                      # brings ledger + policy engine
+    # coordinator (brings ledger + policy engine) lives in the SRC package
+    import SRC.Application.execution_engine as coordinator
     from mock_services import inventory, billing, crm
 
     # start all servers in background threads
