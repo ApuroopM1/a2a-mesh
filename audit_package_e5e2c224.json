@@ -1,0 +1,123 @@
+{
+  "audit_package_version": "1.0",
+  "algorithm": "Ed25519",
+  "body": {
+    "execution_id": "e5e2c224-6f3f-4f54-9f76-a1553cbf033f",
+    "generated_at": "2026-07-09T12:58:03.785421+00:00",
+    "incident_report": {
+      "execution_id": "e5e2c224-6f3f-4f54-9f76-a1553cbf033f",
+      "workflow_id": "46d7af7a-9796-425b-af02-8d91d6fd8eb2",
+      "status": "compensated",
+      "event_count": 12,
+      "failed_agent": "AgentC",
+      "compensated_agents": [
+        "AgentB",
+        "AgentA"
+      ],
+      "policy_blocks": [],
+      "started_at": "2026-07-09T11:55:21.456048+00:00",
+      "ended_at": "2026-07-09T11:55:23.209139+00:00",
+      "record_integrity": "VERIFIED",
+      "integrity_detail": {
+        "valid": true,
+        "events": 12,
+        "head_hash": "a4a202579c281cc0921551a73a1068576a62b0ddd9f0bcc5f57a1c2c923eaf5f"
+      }
+    },
+    "ledger_integrity": {
+      "valid": true,
+      "events": 12,
+      "head_hash": "a4a202579c281cc0921551a73a1068576a62b0ddd9f0bcc5f57a1c2c923eaf5f"
+    },
+    "events": [
+      {
+        "seq": 0,
+        "event_type": "WorkflowStarted",
+        "agent_id": null,
+        "content_hash": "fe82444640d3c19af27b49091ececb4791c42d401092611631a753fbd0a7d387",
+        "prev_hash": null
+      },
+      {
+        "seq": 1,
+        "event_type": "WorkflowPlanRegistered",
+        "agent_id": null,
+        "content_hash": "b6b15ade878f35434305efcaf5b79c15c4b1e2e5d83b7b3f4ba1f22ff006d32b",
+        "prev_hash": "fe82444640d3c19af27b49091ececb4791c42d401092611631a753fbd0a7d387"
+      },
+      {
+        "seq": 2,
+        "event_type": "CompensationsRegistered",
+        "agent_id": null,
+        "content_hash": "a9657cc785dcdee6817cb01360173ef233d40bc3e24e2e38b80055f292af2bba",
+        "prev_hash": "b6b15ade878f35434305efcaf5b79c15c4b1e2e5d83b7b3f4ba1f22ff006d32b"
+      },
+      {
+        "seq": 3,
+        "event_type": "AgentStarted",
+        "agent_id": "AgentA",
+        "content_hash": "51e10cc76099b3ac1dfa5d50c2dc4edc4a975b108dcd1950355d5bfe644e6d2d",
+        "prev_hash": "a9657cc785dcdee6817cb01360173ef233d40bc3e24e2e38b80055f292af2bba"
+      },
+      {
+        "seq": 4,
+        "event_type": "AgentCompleted",
+        "agent_id": "AgentA",
+        "content_hash": "335564259d647ceeb28a758b0c2a128cb49f106056179d9a4844be2d4baf54d4",
+        "prev_hash": "51e10cc76099b3ac1dfa5d50c2dc4edc4a975b108dcd1950355d5bfe644e6d2d"
+      },
+      {
+        "seq": 5,
+        "event_type": "AgentStarted",
+        "agent_id": "AgentB",
+        "content_hash": "e408f2d956ad73ba59439050e2379021747fe70a364c36243d95a8edd9ffd650",
+        "prev_hash": "335564259d647ceeb28a758b0c2a128cb49f106056179d9a4844be2d4baf54d4"
+      },
+      {
+        "seq": 6,
+        "event_type": "AgentCompleted",
+        "agent_id": "AgentB",
+        "content_hash": "96b33edc82d2c6d899f6e294d632949f4378b3a749f905213bf9d815205add0e",
+        "prev_hash": "e408f2d956ad73ba59439050e2379021747fe70a364c36243d95a8edd9ffd650"
+      },
+      {
+        "seq": 7,
+        "event_type": "AgentStarted",
+        "agent_id": "AgentC",
+        "content_hash": "e210ddf29c829b3a6c4abbf59f99ea59db794eba82018e46842a8001e36c5bfd",
+        "prev_hash": "96b33edc82d2c6d899f6e294d632949f4378b3a749f905213bf9d815205add0e"
+      },
+      {
+        "seq": 8,
+        "event_type": "AgentFailed",
+        "agent_id": "AgentC",
+        "content_hash": "0a1085790bd1ebb2d75a112ed3158b25b416e667488edd1b7156c48c5ab8d9cb",
+        "prev_hash": "e210ddf29c829b3a6c4abbf59f99ea59db794eba82018e46842a8001e36c5bfd"
+      },
+      {
+        "seq": 9,
+        "event_type": "CompensationFired",
+        "agent_id": "AgentB",
+        "content_hash": "9ae0b1078cf22344b82fbc1a5a9c19c61291af4f4b65fd6dfbfccf35e2cc023f",
+        "prev_hash": "0a1085790bd1ebb2d75a112ed3158b25b416e667488edd1b7156c48c5ab8d9cb"
+      },
+      {
+        "seq": 10,
+        "event_type": "CompensationFired",
+        "agent_id": "AgentA",
+        "content_hash": "eed1e63b9b97d5d384bd875ff3b56db942ae0360d88cfa76b5d07f3b8cb6bc2d",
+        "prev_hash": "9ae0b1078cf22344b82fbc1a5a9c19c61291af4f4b65fd6dfbfccf35e2cc023f"
+      },
+      {
+        "seq": 11,
+        "event_type": "WorkflowCompensated",
+        "agent_id": null,
+        "content_hash": "a4a202579c281cc0921551a73a1068576a62b0ddd9f0bcc5f57a1c2c923eaf5f",
+        "prev_hash": "eed1e63b9b97d5d384bd875ff3b56db942ae0360d88cfa76b5d07f3b8cb6bc2d"
+      }
+    ],
+    "event_count": 12
+  },
+  "body_sha256": "3e7b559301880f47c7fcc0953ce402061d7697ae7d4808dd2ecff916886dcac8",
+  "signature": "0ed78eb14a91ad517687d5b664dcf60e1aa266fc757f5b4fd28767f881e341617c04e3c46f1eb124f0ad1789801ceb3ef9c84b757138d7ad8de1fd236fa3cf0e",
+  "public_key": "5b8602630029611d32b2a1883c6b4ba24a22681fd58dd323470421f3227fa83b"
+}
