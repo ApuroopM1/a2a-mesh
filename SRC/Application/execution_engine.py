@@ -223,6 +223,54 @@ def post_step(body: StepIn):
             "reason": decision["reason"], "action": "policy passed — agent started"}
 
 
+# ================================================================
+# PILLAR 2 — PLAN PERSISTENCE (step 2a)
+# The plan is the ordered list of steps a workflow intends to run, each with
+# its real do/undo URLs. Persisting it as an event is what lets a fresh
+# coordinator later reconstruct "what remains" after a crash. Stored on its
+# own event so it lives in the same ledger and is itself auditable.
+# ================================================================
+class PlanStep(BaseModel):
+    agent_id: str
+    do_url: str
+    undo_url: str
+    undo_action: Optional[str] = None
+
+
+class PlanIn(BaseModel):
+    execution_id: str
+    workflow_id: str
+    steps: list[PlanStep]
+
+
+def register_plan(execution_id: str, workflow_id: str, steps: list[dict]) -> dict:
+    """Record the ordered step plan (with do/undo URLs) for an execution."""
+    append_event(
+        execution_id=execution_id,
+        workflow_id=workflow_id,
+        event_type=CompEventType.WorkflowPlanRegistered.value,
+        agent_id=None,
+        payload={"kind": "workflow_plan", "steps": steps},
+    )
+    return {"registered_steps": len(steps), "execution_id": execution_id}
+
+
+def _load_plan(execution_id: str) -> list[dict]:
+    """Recover the ordered step plan from the ledger."""
+    for e in get_events(execution_id):
+        payload = e.payload or {}
+        if payload.get("kind") == "workflow_plan":
+            return payload.get("steps", [])
+    return []
+
+
+@app.post("/plan")
+def post_plan(body: PlanIn):
+    """Persist the ordered step plan for an execution."""
+    steps = [s.model_dump() for s in body.steps]
+    return register_plan(body.execution_id, body.workflow_id, steps)
+
+
 # ---- Auto-trigger: replace the ledger's /event so an AgentFailed rolls back ----
 # The ledger registers POST /event first (on import). FastAPI matches the FIRST
 # matching route, so we must REMOVE the ledger's /event before registering ours,
