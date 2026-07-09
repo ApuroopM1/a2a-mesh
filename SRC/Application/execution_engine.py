@@ -641,6 +641,55 @@ loadList(); setInterval(loadList, 4000);
 </body></html>"""
 
 
+# ================================================================
+# TRANSLATE ENDPOINT — wire the Schema Translator live.
+# Ingest a framework tool -> mesh-ready PlanStep (strict 4 fields).
+# ================================================================
+from SRC.Application import schema_translator as _xlate  # noqa: E402
+
+
+class TranslateIn(BaseModel):
+    tool: dict[str, Any]
+    framework: str = "langchain"
+    base_url: str = ""
+    undo_url: Optional[str] = None
+    undo_action: Optional[str] = None
+
+
+@app.post("/translate/langchain")
+def translate_langchain(body: TranslateIn):
+    """LangChain tool -> mesh-ready PlanStep. Requires operator compensation
+    (the framework has none). Returns a step matching /plan's PlanStep exactly,
+    or mesh_ready=False with guidance if compensation is missing."""
+    step = _xlate.translate_tool_to_step(body.framework, body.tool, base_url=body.base_url)
+
+    if body.undo_url or body.undo_action:
+        step = _xlate.declare_compensation(step, undo_url=body.undo_url,
+                                           undo_action=body.undo_action)
+
+    ready = _xlate.mesh_ready(step)
+    if not ready:
+        return {"mesh_ready": False,
+                "reason": "compensation UNDECLARED — a LangChain tool has no undo. "
+                          "Supply undo_url and/or undo_action to make it mesh-ready.",
+                "translated_step_preview": step}
+
+    # map DOWN to the exact 4 fields /plan's strict PlanStep accepts
+    plan_step = {
+        "agent_id": step["agent_id"],
+        "do_url": step["do_url"],
+        "undo_url": step["undo_url"] or "",
+        "undo_action": step.get("undo_action"),
+    }
+    return {"mesh_ready": True,
+            "plan_step": plan_step,
+            "dropped_metadata": {
+                "description": step.get("description"),
+                "payload_schema": step.get("payload_schema"),
+                "source_framework": step.get("source_framework"),
+            }}
+
+
 @app.get("/coordinator")
 def coordinator_health():
     return {
