@@ -34,6 +34,7 @@ class CompEventType(str, Enum):
     WorkflowCompensated     = "WorkflowCompensated"
     PolicyChecked           = "PolicyChecked"    # a step passed policy
     PolicyBlocked           = "PolicyBlocked"    # a step was blocked by policy
+    WorkflowPlanRegistered  = "WorkflowPlanRegistered"
 
 
 # ------------------------------------------------------------------
