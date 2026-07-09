@@ -42,6 +42,12 @@ def run_one_workflow(fail_probability: float) -> dict:
     ex = httpx.post(COORD + "/execute", json={"workflow_id": wf["workflow_id"]}).json()
     eid, wid = ex["execution_id"], ex["workflow_id"]
 
+    # register the ordered plan (Pillar 2) so a crashed workflow can be resumed
+    plan_steps = [{"agent_id": a["id"], "do_url": a["do"],
+                   "undo_url": a["undo"], "undo_action": a["action"]} for a in AGENTS]
+    httpx.post(COORD + "/plan",
+               json={"execution_id": eid, "workflow_id": wid, "steps": plan_steps})
+
     # register compensations with real undo URLs
     comp_map = {a["id"]: {"undo_url": a["undo"], "undo_action": a["action"]} for a in AGENTS}
     httpx.post(COORD + "/compensations",
