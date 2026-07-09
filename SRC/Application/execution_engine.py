@@ -7,6 +7,7 @@
 # It reuses the ledger for everything: it reads completed steps FROM the
 # ledger and writes compensation events BACK to the ledger.
 
+import uuid
 from enum import Enum
 from typing import Any, Optional
 
@@ -17,7 +18,7 @@ from pydantic import BaseModel
 # Reuse the running ledger — same app, same Supabase, same table.
 # (SRC package structure: ledger lives at SRC/Application/execution_ledger.py)
 import SRC.Application.execution_ledger as ledger
-from SRC.Application.execution_ledger import app, get_events, append_event, get_latest_state, EventType
+from SRC.Application.execution_ledger import app, get_events, append_event, get_latest_state, EventType, create_execution
 
 # Integration: the coordinator uses the policy engine to gate steps.
 # (policy engine lives at SRC/Application/policy_service.py)
@@ -688,6 +689,77 @@ def translate_langchain(body: TranslateIn):
                 "payload_schema": step.get("payload_schema"),
                 "source_framework": step.get("source_framework"),
             }}
+
+
+# ================================================================
+# ROUTE SERVICE — persisted, versioned, reusable workflow templates.
+# Register a plan once; launch executions from it by route_id.
+# ================================================================
+from SRC.Application import route_store as _routes  # noqa: E402
+
+
+class RouteIn(BaseModel):
+    route_id: str
+    steps: list[PlanStep]
+    compensation_map: dict[str, Any] = {}
+
+
+class ExecuteRouteIn(BaseModel):
+    route_id: str
+    version: Optional[int] = None
+
+
+@app.post("/routes")
+def create_route(body: RouteIn):
+    """Register a new version of a named route."""
+    steps = [s.model_dump() for s in body.steps]
+    return _routes.register_route(body.route_id, steps, body.compensation_map)
+
+
+@app.get("/routes")
+def list_all_routes():
+    return {"routes": _routes.list_routes()}
+
+
+@app.get("/routes/{route_id}")
+def get_one_route(route_id: str, version: Optional[int] = None):
+    r = _routes.get_route(route_id, version)
+    if not r:
+        raise HTTPException(status_code=404, detail=f"No route '{route_id}'"
+                            + (f" v{version}" if version else ""))
+    return r
+
+
+@app.get("/routes/{route_id}/versions")
+def get_route_versions(route_id: str):
+    return {"route_id": route_id, "versions": _routes.list_versions(route_id)}
+
+
+@app.post("/execute_route")
+def execute_route(body: ExecuteRouteIn):
+    """Launch a real execution FROM a stored route — by reference, not by
+    re-sending the plan. Creates the execution, registers the route's plan
+    and compensation map, returns the execution_id."""
+    route = _routes.get_route(body.route_id, body.version)
+    if not route:
+        raise HTTPException(status_code=404, detail=f"No route '{body.route_id}'")
+
+    wf = str(uuid.uuid4())
+    eid = create_execution(wf)
+    steps = route["steps"]
+    comp_map = route.get("compensation_map") or {}
+
+    register_plan(eid, wf, steps)
+    if comp_map:
+        register_compensations(eid, wf, comp_map)
+
+    return {
+        "execution_id": eid,
+        "workflow_id": wf,
+        "route_id": route["route_id"],
+        "route_version": route["version"],
+        "steps": len(steps),
+    }
 
 
 @app.get("/coordinator")
