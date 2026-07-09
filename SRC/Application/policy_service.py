@@ -19,6 +19,8 @@ from typing import Any, Optional
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+import celpy  # CEL expression evaluation (V1 CEL-lite)
+
 
 # ------------------------------------------------------------------
 # Rule + Policy model — this is the "authoring" format. It's data.
@@ -29,6 +31,7 @@ class RuleType(str, Enum):
     required_field  = "required_field"
     max_value       = "max_value"
     value_in_set    = "value_in_set"
+    cel = "cel"  # a CEL expression; TRUE means BLOCK
 
 
 class Rule(BaseModel):
@@ -38,7 +41,8 @@ class Rule(BaseModel):
     field: Optional[str] = None            # for field-based rules
     allowed: Optional[list[str]] = None    # for allowed_source / value_in_set
     threshold: Optional[float] = None      # for max_value
-    message: Optional[str] = None          # human-readable reason on block
+    message: Optional[str] = None
+    expr: Optional[str] = None  # CEL expression string, for type=cel          # human-readable reason on block
 
 
 class FailMode(str, Enum):
@@ -167,6 +171,19 @@ def _eval_rule(rule: Rule, ctx: CallContext) -> tuple[Optional[bool], str]:
             if val in (rule.allowed or []):
                 return False, "value allowed"
             return True, rule.message or f"{rule.field}='{val}' not in allowed set"
+        if rule.type == RuleType.cel:
+            # Evaluate a CEL expression against the call. Convention: TRUE = BLOCK.
+            env = celpy.Environment()
+            ast = env.compile(rule.expr)
+            prog = env.program(ast)
+            activation = {
+                "payload": celpy.json_to_cel(ctx.payload),
+                "source": ctx.source_agent,
+                "target": ctx.target_agent,
+            }
+            if bool(prog.evaluate(activation)):
+                return True, rule.message or f"CEL matched (block): {rule.expr}"
+            return False, "CEL expression passed"
 
     except Exception as e:
         return None, f"rule error: {e}"
