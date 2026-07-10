@@ -796,6 +796,38 @@ def verify_snapshot_ep(body: SnapshotVerifyIn):
     return _snapshots.verify_snapshot(body.snapshot, body.public_key)
 
 
+# ===============================================================
+# MODEL STEP WIRE — run a captured model call inside a live execution.
+# LIVE auto-assigns the next seq; REPLAY reproduces a captured call by seq.
+# ================================================================
+from SRC.Application import replay_wire as _rwire  # noqa: E402
+
+
+class ModelStepIn(BaseModel):
+    execution_id: str
+    prompt: str
+    mode: str = "live"
+    seq: Optional[int] = None
+
+
+@app.post("/model_step")
+def run_model_step_ep(body: ModelStepIn):
+    """Run one model step wired into a live execution (LIVE auto-seq or REPLAY)."""
+    try:
+        return _rwire.run_model_step(
+            body.execution_id, body.prompt, mode=body.mode, seq=body.seq)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+@app.get("/model_step/{execution_id}")
+def list_model_steps_ep(execution_id: str):
+    return {"execution_id": execution_id,
+            "captured": _rwire.list_model_steps(execution_id)}
+
+
 @app.get("/coordinator")
 def coordinator_health():
     return {
