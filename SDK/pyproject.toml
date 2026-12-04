@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "a2a-mesh"
+version = "0.1.0"
+description = "A2A-Mesh SDK: rollback and workflow guardrails for multi-agent workflows"
+requires-python = ">=3.10"
+dependencies = ["httpx>=0.24"]
+
+[tool.setuptools]
+packages = ["a2a_mesh"]

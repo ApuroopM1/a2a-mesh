@@ -172,12 +172,14 @@ def register_compensations(execution_id: str, workflow_id: str, comp_map: dict[s
 
 
 def _load_comp_map(execution_id: str) -> dict[str, str]:
-    """Recover the compensation map from the ledger."""
+    """Recover the compensation map from the ledger. Several registrations
+    are merged in order (the SDK registers one step at a time)."""
+    merged: dict[str, Any] = {}
     for e in get_events(execution_id):
         payload = e.payload or {}
         if payload.get("kind") == "compensation_registration":
-            return payload.get("compensation_map", {})
-    return {}
+            merged.update(payload.get("compensation_map", {}))
+    return merged
 
 
 # ------------------------------------------------------------------
@@ -241,6 +243,17 @@ def _undo_one(execution_id: str, workflow_id: str, agent: str,
     else:
         undo_action = str(target) if target else f"undo_{agent}"
     key = _idem_key(execution_id, agent)
+
+    if isinstance(target, dict) and target.get("mode") == "local":
+        # an SDK step whose undo is a Python function: only the SDK process
+        # can run it. Record that honestly; the SDK finishes it via /undo.
+        err = "local undo: must be run by the SDK process (POST /undo phase=done)"
+        append_event(execution_id=execution_id, workflow_id=workflow_id,
+                     event_type=CompEventType.CompensationFailed.value, agent_id=agent,
+                     payload={"undo_action": undo_action, "idempotency_key": key,
+                              "attempts": 0, "error": err, "mode": "local"})
+        return {"agent": agent, "undo_action": undo_action, "called": False,
+                "ok": False, "attempts": 0, "error": err}
 
     append_event(execution_id=execution_id, workflow_id=workflow_id,
                  event_type=CompEventType.CompensationIntent.value, agent_id=agent,
@@ -358,6 +371,7 @@ class StepIn(BaseModel):
     customers: list[str] = []                # G-03 (customer ids)
     touches: list[str] = []                  # G-03 (systems)
     irreversible: bool = False               # G-01 / G-04
+    sdk_driven: bool = False                 # SDK runs the rollback itself (Phase 2)
 
 
 def _trip_payload(t: "guardrails.Trip") -> dict[str, Any]:
@@ -366,14 +380,19 @@ def _trip_payload(t: "guardrails.Trip") -> dict[str, Any]:
 
 
 def _halt(execution_id: str, workflow_id: str, agent_id: Optional[str],
-          trip: "guardrails.Trip") -> dict[str, Any]:
-    """A guardrail tripped mid-run: halt, then roll back every completed step."""
+          trip: "guardrails.Trip", sdk_driven: bool = False) -> dict[str, Any]:
+    """A guardrail tripped mid-run: halt, then roll back every completed step.
+    With sdk_driven the SDK runs the rollback itself (so its local undos keep
+    exact reverse order); the coordinator still records the halt."""
     run = _get_run(execution_id)
     if run:
         guardrails.mark_halted(run)
     append_event(execution_id=execution_id, workflow_id=workflow_id,
                  event_type=CompEventType.WorkflowHalted.value, agent_id=agent_id,
-                 payload={"guardrail": trip.guardrail, "reason": trip.reason})
+                 payload={"guardrail": trip.guardrail, "reason": trip.reason,
+                          "sdk_driven": sdk_driven})
+    if sdk_driven:
+        return {"execution_id": execution_id, "status": "rollback_by_sdk"}
     return compensate(execution_id)
 
 
@@ -389,7 +408,8 @@ def _apply_guardrails(body: StepIn) -> Optional[JSONResponse]:
                      payload={"set_id": run.set_id, "version": run.version,
                               "mode": gs.mode.value, "started_at": run.started_at,
                               # full copy of the set, so a restart can rebuild it
-                              "set": gs.model_dump(mode="json")})
+                              "set": gs.model_dump(mode="json"),
+                              "sdk_driven": body.sdk_driven})
     if run is None:
         return None  # no guardrails on this run
 
@@ -429,7 +449,8 @@ def _apply_guardrails(body: StepIn) -> Optional[JSONResponse]:
             "guardrail": t.guardrail, "reason": t.reason, "expires_at": p.expires_at})
 
     if v.outcome == "halt":
-        comp = _halt(body.execution_id, body.workflow_id, body.agent_id, t)
+        comp = _halt(body.execution_id, body.workflow_id, body.agent_id, t,
+                     sdk_driven=body.sdk_driven)
         return JSONResponse(status_code=409, content={
             "allowed": False, "status": "halted", "agent_id": body.agent_id,
             "guardrail": t.guardrail, "reason": t.reason, "rollback": comp})
@@ -539,7 +560,13 @@ def _deny(execution_id: str, step: str, outcome: str, by: str, reason: str) -> d
     trip = guardrails.Trip(guardrail="G-04", name="approval",
                            action=guardrails.Action.halt_and_rollback,
                            reason=f"approval {outcome} for '{step}'")
-    comp = _halt(execution_id, wid, step, trip)
+    # an SDK run is waiting on this decision: on a denial it runs the rollback
+    # itself (exact reverse order, Python undos included). An expired approval
+    # means the SDK has stopped waiting, so the coordinator rolls back.
+    sdk = outcome == "denied" and any(
+        e.event_type == CompEventType.GuardrailsAttached.value and (e.payload or {}).get("sdk_driven")
+        for e in get_events(execution_id))
+    comp = _halt(execution_id, wid, step, trip, sdk_driven=sdk)
     return {"status": "rolled_back", "decision": outcome, "rollback": comp}
 
 
@@ -869,8 +896,10 @@ def post_event_with_autocompensate(body: EventIn):
     """Append an event; if it is AgentFailed, automatically compensate."""
     result = _ledger_post_event(body)
     if body.event_type == EventType.AgentFailed:
-        comp = compensate(body.execution_id)
-        result["auto_compensation"] = comp
+        if (body.payload or {}).get("sdk_driven"):
+            result["auto_compensation"] = {"status": "rollback_by_sdk"}
+        else:
+            result["auto_compensation"] = compensate(body.execution_id)
         run = _get_run(body.execution_id)
         if run:
             guardrails.mark_halted(run)
@@ -892,7 +921,8 @@ def post_event_with_autocompensate(body: EventIn):
                              agent_id=body.agent_id, payload=_trip_payload(t))
                 result["guardrail_halt"] = {
                     "guardrail": t.guardrail, "reason": t.reason,
-                    "rollback": _halt(body.execution_id, body.workflow_id, body.agent_id, t)}
+                    "rollback": _halt(body.execution_id, body.workflow_id, body.agent_id, t,
+                                      sdk_driven=bool((body.payload or {}).get("sdk_driven")))}
     return result
 
 
@@ -1402,3 +1432,53 @@ def get_execution_status(execution_id: str):
         "ended_at": events[-1].created_at if status in ("completed", "compensated") else None,
         "lease": _lease_store.holder(execution_id),
     }
+
+
+# ================================================================
+# PHASE 2: SDK-DRIVEN ROLLBACK, one undo at a time
+#   phase "run"    -> the coordinator runs this step's URL undo (retries, key)
+#   phase "intent" -> the SDK is about to run a local (Python) undo
+#   phase "done"   -> the SDK reports how its local undo went
+# The SDK calls these in exact reverse order, then POST /resume_rollback to
+# close the run. If the SDK dies part way, /recover finishes the URL undos and
+# flags the local ones as compensation_failed (with an alert).
+# ================================================================
+class UndoIn(BaseModel):
+    phase: str = "run"                   # run | intent | done
+    ok: bool = True
+    error: Optional[str] = None
+    result: Optional[dict[str, Any]] = None
+
+
+@app.post("/undo/{execution_id}/{agent}")
+def post_undo_one(execution_id: str, agent: str, body: UndoIn):
+    events = get_events(execution_id)
+    if not events:
+        raise HTTPException(status_code=404, detail=f"No execution '{execution_id}'")
+    with _lease(execution_id):
+        events = get_events(execution_id)
+        wid = events[0].workflow_id
+        if any(e.event_type == CompEventType.CompensationFired.value and e.agent_id == agent
+               for e in events):
+            return {"agent": agent, "ok": True, "already": True}
+        comp_map = _load_comp_map(execution_id)
+        if agent not in comp_map:
+            raise HTTPException(status_code=404, detail=f"No undo registered for '{agent}'")
+        key = _idem_key(execution_id, agent)
+        if body.phase == "run":
+            return _undo_one(execution_id, wid, agent, comp_map, note="fired by SDK")
+        if body.phase == "intent":
+            append_event(execution_id=execution_id, workflow_id=wid,
+                         event_type=CompEventType.CompensationIntent.value, agent_id=agent,
+                         payload={"idempotency_key": key, "mode": "local"})
+            return {"agent": agent, "idempotency_key": key}
+        if body.phase == "done":
+            et = (CompEventType.CompensationFired if body.ok
+                  else CompEventType.CompensationFailed).value
+            append_event(execution_id=execution_id, workflow_id=wid, event_type=et,
+                         agent_id=agent,
+                         payload={"mode": "local", "idempotency_key": key,
+                                  "called": True, "resulting_state": body.result,
+                                  "error": body.error, "note": "run by SDK"})
+            return {"agent": agent, "ok": body.ok}
+        raise HTTPException(status_code=422, detail="phase must be run, intent or done")
