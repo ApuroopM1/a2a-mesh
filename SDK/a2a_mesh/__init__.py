@@ -20,7 +20,8 @@ workflow guardrails (G-01 to G-07) before it runs.
         charge(order)        # if this raises, reserve is undone
 
 Undo can be:
-  - a URL: the coordinator calls it (durable: survives an SDK crash)
+  - a URL, or HttpUndo(url, body=lambda r: {...}): the coordinator calls it
+    (durable: survives an SDK crash)
   - a Python function: the SDK calls it with the step's return value
     (runs in this process; if the process dies mid-rollback, the run is
     flagged compensation_failed and an alert is raised)
@@ -29,6 +30,7 @@ Undo can be:
 
 from .client import (
     ApprovalPending,
+    HttpUndo,
     Mesh,
     MeshError,
     StepBlocked,
@@ -38,10 +40,12 @@ from .client import (
     idempotency_key,
     report_cost,
     step,
+    undo_key,
 )
 
 __all__ = [
-    "Mesh", "Workflow", "step", "report_cost", "idempotency_key", "current_workflow",
+    "Mesh", "Workflow", "step", "HttpUndo", "report_cost", "idempotency_key", "undo_key",
+    "current_workflow",
     "MeshError", "StepBlocked", "WorkflowHalted", "ApprovalPending",
 ]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

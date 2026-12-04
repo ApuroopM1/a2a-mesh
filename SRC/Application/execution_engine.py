@@ -108,13 +108,15 @@ def _idem_key(execution_id: str, agent: str, kind: str = "undo") -> str:
     return f"{execution_id}:{agent}:{kind}"
 
 
-def _call_with_retries(url: str, key: str) -> tuple[bool, Optional[dict], int, Optional[str]]:
+def _call_with_retries(url: str, key: str,
+                       body: Optional[dict] = None) -> tuple[bool, Optional[dict], int, Optional[str]]:
     """POST with an Idempotency-Key, retrying with exponential backoff.
-    Returns (ok, body, attempts, last_error)."""
+    `body` carries what the undo needs (e.g. the charge id). Returns
+    (ok, response_body, attempts, last_error)."""
     last_err = None
     for attempt in range(1, UNDO_RETRIES + 1):
         try:
-            resp = _http_post(url, json={"idempotency_key": key},
+            resp = _http_post(url, json={**(body or {}), "idempotency_key": key},
                               headers={"Idempotency-Key": key})
             resp.raise_for_status()
             try:
@@ -247,7 +249,11 @@ def _undo_one(execution_id: str, workflow_id: str, agent: str,
     if isinstance(target, dict) and target.get("mode") == "local":
         # an SDK step whose undo is a Python function: only the SDK process
         # can run it. Record that honestly; the SDK finishes it via /undo.
-        err = "local undo: must be run by the SDK process (POST /undo phase=done)"
+        prior = [e for e in get_events(execution_id)
+                 if e.event_type == CompEventType.CompensationFailed.value and e.agent_id == agent
+                 and (e.payload or {}).get("note") == "run by SDK"]
+        err = ((prior[-1].payload or {}).get("error") if prior else None) or \
+            "local undo: must be run by the SDK process (POST /undo phase=done)"
         append_event(execution_id=execution_id, workflow_id=workflow_id,
                      event_type=CompEventType.CompensationFailed.value, agent_id=agent,
                      payload={"undo_action": undo_action, "idempotency_key": key,
@@ -260,9 +266,10 @@ def _undo_one(execution_id: str, workflow_id: str, agent: str,
                  payload={"idempotency_key": key, "undo_url": undo_url,
                           "undo_action": undo_action})
 
+    undo_body = target.get("undo_body") if isinstance(target, dict) else None
     ok, body, attempts, err = True, None, 0, None
     if undo_url:
-        ok, body, attempts, err = _call_with_retries(undo_url, key)
+        ok, body, attempts, err = _call_with_retries(undo_url, key, undo_body)
 
     if not ok:
         append_event(execution_id=execution_id, workflow_id=workflow_id,

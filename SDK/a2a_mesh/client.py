@@ -4,12 +4,36 @@
 import contextvars
 import functools
 import time
+import uuid
 from typing import Any, Callable, Optional, Union
 
 import httpx
 
 _CURRENT: contextvars.ContextVar[Optional["Workflow"]] = contextvars.ContextVar(
     "a2a_mesh_workflow", default=None)
+_UNDO_KEY: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "a2a_mesh_undo_key", default=None)
+
+
+class HttpUndo:
+    """An undo the coordinator calls over HTTP (durable: survives an SDK crash).
+
+    url   the undo endpoint
+    body  what the undo needs: a dict, or a function of the step's result,
+          e.g. lambda r: {"charge_id": r["id"]}. Stored in the ledger after
+          the step succeeds, and sent with an Idempotency-Key."""
+
+    def __init__(self, url: str, body: Union[dict, Callable[[Any], dict], None] = None):
+        self.url, self.body = url, body
+
+    def body_for(self, result: Any) -> Optional[dict]:
+        if self.body is None:
+            return None
+        return self.body(result) if callable(self.body) else dict(self.body)
+
+
+def _is_remote(undo: Any) -> bool:
+    return isinstance(undo, (str, HttpUndo))
 
 
 # ------------------------------------------------------------------
@@ -75,6 +99,21 @@ class Mesh:
 
 
 # ------------------------------------------------------------------
+# Workflow ids: the ledger stores them as UUIDs
+# ------------------------------------------------------------------
+_NS = uuid.uuid5(uuid.NAMESPACE_URL, "a2a-mesh/workflow")
+
+
+def workflow_uuid(name_or_id: str) -> str:
+    """A UUID stays as it is. A readable name ("checkout") becomes a stable
+    UUID: the same name always gives the same id, so runs group together."""
+    try:
+        return str(uuid.UUID(str(name_or_id)))
+    except ValueError:
+        return str(uuid.uuid5(_NS, str(name_or_id)))
+
+
+# ------------------------------------------------------------------
 # One run of a workflow
 # ------------------------------------------------------------------
 class Workflow:
@@ -84,7 +123,8 @@ class Workflow:
 
     def __init__(self, mesh: Mesh, workflow_id: str):
         self.mesh = mesh
-        self.workflow_id = workflow_id
+        self.name = workflow_id
+        self.workflow_id = workflow_uuid(workflow_id)
         self.execution_id: Optional[str] = None
         self.completed: list[tuple[str, Any, Any]] = []   # (name, undo, result)
         self.current_step: Optional[str] = None
@@ -128,11 +168,23 @@ class Workflow:
         so a retry after a crash is applied only once."""
         return f"{self.execution_id}:{step_name or self.current_step}:do"
 
-    def _register(self, name: str, undo: Any) -> None:
+    def _register(self, name: str, undo: Any, result: Any = None, after: bool = False) -> None:
         if undo is None:
             return
-        entry = ({"undo_url": undo, "undo_action": f"undo_{name}"} if isinstance(undo, str)
-                 else {"mode": "local", "undo_action": getattr(undo, "__name__", f"undo_{name}")})
+        if isinstance(undo, HttpUndo):
+            if after and undo.body is None:
+                return                         # nothing new to store
+            entry = {"undo_url": undo.url, "undo_action": f"undo_{name}"}
+            if after:
+                entry["undo_body"] = undo.body_for(result)
+        elif isinstance(undo, str):
+            if after:
+                return
+            entry = {"undo_url": undo, "undo_action": f"undo_{name}"}
+        else:
+            if after:
+                return
+            entry = {"mode": "local", "undo_action": getattr(undo, "__name__", f"undo_{name}")}
         r = self.mesh._post("/compensations", {"execution_id": self.execution_id,
                                                "workflow_id": self.workflow_id,
                                                "compensation_map": {name: entry}})
@@ -165,6 +217,7 @@ class Workflow:
         self.current_step = name
         self._actual_cost = None
         result = fn(*args, **kwargs)           # an exception here fails the run
+        self._register(name, undo, result, after=True)   # store the undo's details
         payload = {"sdk_driven": True}
         if self._actual_cost is not None:
             payload["actual_cost"] = self._actual_cost
@@ -201,7 +254,7 @@ class Workflow:
         for name, undo, result in reversed(self.completed):
             if undo is None:
                 continue
-            if isinstance(undo, str):
+            if _is_remote(undo):
                 r = self.mesh._post(f"/undo/{self.execution_id}/{name}", {"phase": "run"}).json()
                 (fired if r.get("ok") else failed).append(name)
             else:
@@ -212,7 +265,10 @@ class Workflow:
         self.rollback = {"undone": fired, "failed": failed, "status": self.status}
 
     def _run_local_undo(self, name: str, undo: Callable, result: Any) -> bool:
-        self.mesh._post(f"/undo/{self.execution_id}/{name}", {"phase": "intent"})
+        r = self.mesh._post(f"/undo/{self.execution_id}/{name}", {"phase": "intent"})
+        key = (r.json() if r.content else {}).get("idempotency_key") or \
+            f"{self.execution_id}:{name}:undo"
+        token = _UNDO_KEY.set(key)
         try:
             out = undo(result)
             self.mesh._post(f"/undo/{self.execution_id}/{name}",
@@ -223,12 +279,14 @@ class Workflow:
             self.mesh._post(f"/undo/{self.execution_id}/{name}",
                             {"phase": "done", "ok": False, "error": str(e)[:500]})
             return False
+        finally:
+            _UNDO_KEY.reset(token)
 
 
 # ------------------------------------------------------------------
 # The decorator
 # ------------------------------------------------------------------
-UndoT = Union[str, Callable[[Any], Any], None]
+UndoT = Union[str, HttpUndo, Callable[[Any], Any], None]
 
 
 def step(undo: UndoT = None, *, name: Optional[str] = None, cost: Optional[float] = None,
@@ -236,7 +294,8 @@ def step(undo: UndoT = None, *, name: Optional[str] = None, cost: Optional[float
          irreversible: bool = False):
     """Mark a function as a workflow step.
 
-    undo          URL or Python function (gets the step's return value) or None
+    undo          URL, HttpUndo(url, body=...), a Python function (gets the
+                  step's return value), or None
     cost          estimated cost, checked against the budget guardrail (G-02)
     records       records this step changes (G-03)
     customers     customer ids it touches (G-03)
@@ -281,3 +340,9 @@ def idempotency_key() -> Optional[str]:
     """Key for the current step's 'do' call (see Workflow.idempotency_key)."""
     wf = _CURRENT.get()
     return wf.idempotency_key() if wf else None
+
+
+def undo_key() -> Optional[str]:
+    """Inside a Python undo: the stable key for this undo. Pass it to the API
+    you call (e.g. Stripe's Idempotency-Key) so a repeat is applied once."""
+    return _UNDO_KEY.get()
