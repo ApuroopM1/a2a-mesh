@@ -1331,15 +1331,26 @@ def _get_run(execution_id: str) -> Optional["guardrails.RunState"]:
         return None
 
 
-def _all_execution_ids(limit_rows: int = 5000) -> list[str]:
-    resp = (ledger.supabase.table(ledger.TABLE).select("execution_id, event_type, created_at")
-            .order("created_at", desc=True).limit(limit_rows).execute())
-    seen, order = set(), []
-    for row in (resp.data or []):
-        if row["execution_id"] not in seen:
-            seen.add(row["execution_id"])
-            order.append(row["execution_id"])
-    return order
+_RECOVERY_SIGNALS = list(_ROLLBACK_MARKERS) + ["GuardrailsAttached"]
+
+
+def _all_execution_ids(page: int = 1000) -> list[str]:
+    """Executions that might need recovery: those with a rollback marker or
+    guardrails attached. Found by event type (not by 'newest N rows'), and
+    paged, so old stuck runs are never missed however big the ledger gets."""
+    seen, order, start = set(), [], 0
+    while True:
+        resp = (ledger.supabase.table(ledger.TABLE).select("execution_id, event_type, created_at")
+                .in_("event_type", _RECOVERY_SIGNALS)
+                .order("created_at", desc=False).range(start, start + page - 1).execute())
+        rows = resp.data or []
+        for row in rows:
+            if row["execution_id"] not in seen:
+                seen.add(row["execution_id"])
+                order.append(row["execution_id"])
+        if len(rows) < page:
+            return order
+        start += page
 
 
 def recover_all() -> dict[str, Any]:

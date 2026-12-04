@@ -33,11 +33,14 @@ _LOCK = threading.Lock()
 class _Query:
     def __init__(self):
         self._f, self._order, self._inserted, self._limit = {}, None, None, None
+        self._in, self._range = None, None
 
     def select(self, *a, **k): return self
     def eq(self, k, v): self._f[k] = v; return self
     def order(self, k, desc=False): self._order = (k, desc); return self
     def limit(self, n): self._limit = n; return self
+    def in_(self, k, vals): self._in = (k, set(vals)); return self
+    def range(self, a, b): self._range = (a, b); return self
 
     def insert(self, row):
         with _LOCK:
@@ -55,6 +58,10 @@ class _Query:
             data = [r for r in _ROWS if all(r.get(k) == v for k, v in self._f.items())]
         if self._order:
             data = sorted(data, key=lambda r: r[self._order[0]], reverse=self._order[1])
+        if self._in:
+            data = [r for r in data if r.get(self._in[0]) in self._in[1]]
+        if self._range:
+            data = data[self._range[0]: self._range[1] + 1]
         if self._limit:
             data = data[: self._limit]
         return types.SimpleNamespace(data=data)
