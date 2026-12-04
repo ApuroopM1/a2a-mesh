@@ -2,7 +2,10 @@
 # Self-contained test of the COMPLETE enforcement layer.
 # No server, no ports, no pasting. Just run:  py test_policy.py
 
-import policy_engine as pe
+import sys, os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import SRC.Application.policy_service as pe
+
 
 print("\n" + "=" * 64)
 print("PART 1 - ENFORCING POLICY (blocks in real time)")
