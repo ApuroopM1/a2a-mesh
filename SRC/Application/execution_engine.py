@@ -1,4 +1,5 @@
 # SRC/Application/execution_engine.py  (was coordinator.py)
+# Dec 2026: workflow guardrails G-01..G-07 added (guardrail_service.py).
 # A2A Mesh — Compensation Coordinator
 # Sits ON TOP of the execution ledger. When an agent fails, it undoes the
 # completed steps in reverse order and records the rollback in the ledger.
@@ -13,6 +14,7 @@ from typing import Any, Optional
 
 import httpx
 from fastapi import HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 # Reuse the running ledger — same app, same Supabase, same table.
@@ -23,6 +25,9 @@ from SRC.Application.execution_ledger import app, get_events, append_event, get_
 # Integration: the coordinator uses the policy engine to gate steps.
 # (policy engine lives at SRC/Application/policy_service.py)
 import SRC.Application.policy_service as policy_engine
+
+# Workflow guardrails (G-01 to G-07): checked in /step after the policy check.
+import SRC.Application.guardrail_service as guardrails
 
 
 # ------------------------------------------------------------------
@@ -36,6 +41,13 @@ class CompEventType(str, Enum):
     PolicyChecked           = "PolicyChecked"    # a step passed policy
     PolicyBlocked           = "PolicyBlocked"    # a step was blocked by policy
     WorkflowPlanRegistered  = "WorkflowPlanRegistered"
+    # Workflow guardrails (see Guardrails spec: Ledger events)
+    GuardrailsAttached      = "GuardrailsAttached"
+    GuardrailChecked        = "GuardrailChecked"
+    GuardrailTripped        = "GuardrailTripped"
+    ApprovalRequested       = "ApprovalRequested"
+    ApprovalDecided         = "ApprovalDecided"
+    WorkflowHalted          = "WorkflowHalted"
 
 
 # ------------------------------------------------------------------
@@ -191,11 +203,94 @@ class StepIn(BaseModel):
     agent_id: str
     policy_id: str
     payload: dict[str, Any] = {}
+    # Workflow guardrails (all optional; existing callers are unaffected)
+    guardrail_set_id: Optional[str] = None   # attaches the run on first step
+    cost: Optional[float] = None             # G-02
+    records: int = 0                         # G-03
+    customers: list[str] = []                # G-03 (customer ids)
+    touches: list[str] = []                  # G-03 (systems)
+    irreversible: bool = False               # G-01 / G-04
+
+
+def _trip_payload(t: "guardrails.Trip") -> dict[str, Any]:
+    return {"guardrail": t.guardrail, "name": t.name, "action": t.action.value,
+            "reason": t.reason, "limit": t.limit, "actual": t.actual}
+
+
+def _halt(execution_id: str, workflow_id: str, agent_id: Optional[str],
+          trip: "guardrails.Trip") -> dict[str, Any]:
+    """A guardrail tripped mid-run: halt, then roll back every completed step."""
+    run = guardrails.get_run(execution_id)
+    if run:
+        guardrails.mark_halted(run)
+    append_event(execution_id=execution_id, workflow_id=workflow_id,
+                 event_type=CompEventType.WorkflowHalted.value, agent_id=agent_id,
+                 payload={"guardrail": trip.guardrail, "reason": trip.reason})
+    return compensate(execution_id)
+
+
+def _apply_guardrails(body: StepIn) -> Optional[JSONResponse]:
+    """Run G-01..G-07 for this step. Returns a response if the step must not
+    start now (blocked / halted / paused); returns None if it may start."""
+    run = guardrails.get_run(body.execution_id)
+    if run is None and body.guardrail_set_id:
+        run = guardrails.attach(body.execution_id, body.guardrail_set_id)
+        gs = guardrails.get_set(run.set_id, run.version)
+        append_event(execution_id=body.execution_id, workflow_id=body.workflow_id,
+                     event_type=CompEventType.GuardrailsAttached.value, agent_id=None,
+                     payload={"set_id": run.set_id, "version": run.version,
+                              "mode": gs.mode.value})
+    if run is None:
+        return None  # no guardrails on this run
+
+    gset = guardrails.get_set(run.set_id, run.version)
+    comp_map = _load_comp_map(body.execution_id)
+    spec = guardrails.StepSpec(step=body.agent_id, has_undo=body.agent_id in comp_map,
+                               irreversible=body.irreversible, cost=body.cost,
+                               records=body.records, customers=body.customers,
+                               touches=body.touches)
+    v = guardrails.evaluate_step(run, gset, spec)
+
+    if v.outcome == "pass":
+        append_event(execution_id=body.execution_id, workflow_id=body.workflow_id,
+                     event_type=CompEventType.GuardrailChecked.value, agent_id=body.agent_id,
+                     payload={"set_id": run.set_id, "version": run.version,
+                              "warnings": [_trip_payload(t) for t in v.warnings],
+                              "cost_so_far": run.cost})
+        guardrails.start_step(run, spec)
+        return None
+
+    t = v.primary
+    append_event(execution_id=body.execution_id, workflow_id=body.workflow_id,
+                 event_type=CompEventType.GuardrailTripped.value, agent_id=body.agent_id,
+                 payload=_trip_payload(t))
+
+    if v.outcome == "pause":
+        p = guardrails.request_approval(run, gset, spec, t.reason)
+        append_event(execution_id=body.execution_id, workflow_id=body.workflow_id,
+                     event_type=CompEventType.ApprovalRequested.value, agent_id=body.agent_id,
+                     payload={"step": spec.step, "approvers": p.approvers,
+                              "expires_at": p.expires_at, "reason": t.reason})
+        return JSONResponse(status_code=202, content={
+            "allowed": False, "status": "awaiting_approval", "agent_id": body.agent_id,
+            "guardrail": t.guardrail, "reason": t.reason, "expires_at": p.expires_at})
+
+    if v.outcome == "halt":
+        comp = _halt(body.execution_id, body.workflow_id, body.agent_id, t)
+        return JSONResponse(status_code=409, content={
+            "allowed": False, "status": "halted", "agent_id": body.agent_id,
+            "guardrail": t.guardrail, "reason": t.reason, "rollback": comp})
+
+    return JSONResponse(status_code=403, content={
+        "allowed": False, "status": "blocked", "agent_id": body.agent_id,
+        "guardrail": t.guardrail, "reason": t.reason,
+        "action": "step blocked by guardrail, agent not started"})
 
 
 @app.post("/step")
 def post_step(body: StepIn):
-    """Run a step through policy enforcement, then start it if allowed."""
+    """Run a step through policy enforcement, then workflow guardrails,
+    then start it if both allow."""
     decision = policy_engine.check_step(
         policy_id=body.policy_id, agent_id=body.agent_id, payload=body.payload)
     if not decision["allowed"]:
@@ -217,12 +312,147 @@ def post_step(body: StepIn):
         payload={"policy_id": decision["policy_id"],
                  "policy_version": decision["policy_version"],
                  "enforced": decision["enforced"], "reason": decision["reason"]})
+
+    # workflow guardrails run after the policy check (G-02..G-07 before each step)
+    stop = _apply_guardrails(body)
+    if stop is not None:
+        return stop
+
     append_event(
         execution_id=body.execution_id, workflow_id=body.workflow_id,
         event_type=EventType.AgentStarted, agent_id=body.agent_id, payload=body.payload)
     return {"allowed": True, "agent_id": body.agent_id,
             "reason": decision["reason"], "action": "policy passed — agent started"}
 
+
+# ---- Guardrail management (spec: APIs) ----
+@app.post("/guardrails")
+def post_guardrails(gset: guardrails.GuardrailSet):
+    """Publish a versioned guardrail set."""
+    g = guardrails.publish_set(gset)
+    on = [k for k, val in g.guardrails.model_dump().items()
+          if val is not None and (k != "no_undo_no_run" or val.get("enabled"))]
+    return {"set_id": g.set_id, "version": g.version, "mode": g.mode.value, "guardrails_on": on}
+
+
+@app.get("/guardrails/{set_id}")
+def get_guardrails(set_id: str):
+    return guardrails.latest_set(set_id)
+
+
+class RegistrationIn(BaseModel):
+    steps: list[guardrails.StepSpec]
+
+
+@app.post("/guardrails/{set_id}/check-registration")
+def post_check_registration(set_id: str, body: RegistrationIn):
+    """G-01 at registration: refuse a workflow whose steps have no undo."""
+    trips = guardrails.check_registration(guardrails.latest_set(set_id), body.steps)
+    return {"ok": not trips, "trips": [_trip_payload(t) for t in trips]}
+
+
+@app.post("/guardrails/{set_id}/shadow-eval")
+def post_guardrails_shadow_eval(set_id: str, proposed: guardrails.GuardrailSet):
+    """Replay a proposed set against recorded runs before enforcing it."""
+    return guardrails.shadow_eval(proposed)
+
+
+@app.get("/guardrails/runs/{execution_id}")
+def get_guardrail_run(execution_id: str):
+    """Live counters for one run (cost, systems, customers, steps, approvals)."""
+    run = guardrails.get_run(execution_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"No guardrails on '{execution_id}'")
+    return {"execution_id": execution_id, "set_id": run.set_id, "version": run.version,
+            "cost": run.cost, "records": run.records, "systems": sorted(run.systems),
+            "customers": sorted(run.customers), "steps_started": run.steps_started,
+            "completed": run.completed, "pending_approvals": list(run.pending),
+            "halted": run.halted}
+
+
+# ---- Approvals (G-04) ----
+def _workflow_id_of(execution_id: str) -> str:
+    events = get_events(execution_id)
+    if not events:
+        raise HTTPException(status_code=404, detail=f"No execution '{execution_id}'")
+    return events[0].workflow_id
+
+
+def _deny(execution_id: str, step: str, outcome: str, by: str, reason: str) -> dict[str, Any]:
+    wid = _workflow_id_of(execution_id)
+    append_event(execution_id=execution_id, workflow_id=wid,
+                 event_type=CompEventType.ApprovalDecided.value, agent_id=step,
+                 payload={"decision": outcome, "by": by, "reason": reason})
+    trip = guardrails.Trip(guardrail="G-04", name="approval",
+                           action=guardrails.Action.halt_and_rollback,
+                           reason=f"approval {outcome} for '{step}'")
+    comp = _halt(execution_id, wid, step, trip)
+    return {"status": "rolled_back", "decision": outcome, "rollback": comp}
+
+
+def _sweep_expired() -> list[dict[str, Any]]:
+    """Expired approvals count as deny: roll those runs back."""
+    swept = []
+    for p in guardrails.expired_approvals():
+        run = guardrails.get_run(p.execution_id)
+        if run and p.step in run.pending:
+            run.pending.pop(p.step, None)
+            swept.append({"execution_id": p.execution_id, "step": p.step,
+                          **_deny(p.execution_id, p.step, "expired", "system", "approval timed out")})
+    return swept
+
+
+@app.get("/approvals")
+def get_approvals(status: str = "pending"):
+    """Runs waiting for approval. Expired ones are rolled back first."""
+    swept = _sweep_expired()
+    pending = [{"execution_id": p.execution_id, "step": p.step, "cost": p.spec.cost,
+                "approvers": p.approvers, "reason": p.reason, "expires_at": p.expires_at}
+               for p in guardrails.pending_approvals()]
+    return {"pending": pending, "expired_and_rolled_back": swept}
+
+
+class DecisionIn(BaseModel):
+    approve: bool
+    by: str = "unknown"
+    reason: str = ""
+
+
+@app.post("/approvals/{execution_id}/{step}")
+def post_approval(execution_id: str, step: str, body: DecisionIn):
+    """Approve: the step starts (after the other guardrails pass).
+    Deny or expired: the run halts and rolls back."""
+    run = guardrails.get_run(execution_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"No guardrails on '{execution_id}'")
+    outcome, spec = guardrails.decide(run, step, body.approve)
+    if outcome != "approved":
+        return _deny(execution_id, step, outcome, body.by, body.reason)
+
+    wid = _workflow_id_of(execution_id)
+    append_event(execution_id=execution_id, workflow_id=wid,
+                 event_type=CompEventType.ApprovalDecided.value, agent_id=step,
+                 payload={"decision": "approved", "by": body.by, "reason": body.reason})
+    gset = guardrails.get_set(run.set_id, run.version)
+    v = guardrails.evaluate_step(run, gset, spec)
+    if v.outcome != "pass":
+        t = v.primary
+        append_event(execution_id=execution_id, workflow_id=wid,
+                     event_type=CompEventType.GuardrailTripped.value, agent_id=step,
+                     payload=_trip_payload(t))
+        if v.outcome == "halt":
+            return JSONResponse(status_code=409, content={
+                "status": "halted", "guardrail": t.guardrail, "reason": t.reason,
+                "rollback": _halt(execution_id, wid, step, t)})
+        return JSONResponse(status_code=403, content={
+            "status": "blocked", "guardrail": t.guardrail, "reason": t.reason})
+    append_event(execution_id=execution_id, workflow_id=wid,
+                 event_type=CompEventType.GuardrailChecked.value, agent_id=step,
+                 payload={"set_id": run.set_id, "version": run.version, "approved_by": body.by})
+    guardrails.start_step(run, spec)
+    append_event(execution_id=execution_id, workflow_id=wid,
+                 event_type=EventType.AgentStarted, agent_id=step, payload={})
+    return {"status": "approved", "action": "approval granted, agent started", "step": step}
 
 # ================================================================
 # PILLAR 2 — PLAN PERSISTENCE (step 2a)
@@ -506,6 +736,28 @@ def post_event_with_autocompensate(body: EventIn):
     if body.event_type == EventType.AgentFailed:
         comp = compensate(body.execution_id)
         result["auto_compensation"] = comp
+        run = guardrails.get_run(body.execution_id)
+        if run:
+            guardrails.mark_halted(run)
+    elif body.event_type == EventType.AgentCompleted and body.agent_id:
+        # fold the finished step into the guardrail counters; actual values
+        # (payload.actual_cost) can trip G-02 / G-03 mid-run -> halt + rollback
+        run = guardrails.get_run(body.execution_id)
+        if run and not run.halted:
+            gset = guardrails.get_set(run.set_id, run.version)
+            actual = (body.payload or {}).get("actual_cost")
+            v = guardrails.complete_step(run, gset, body.agent_id,
+                                         actual_cost=float(actual) if actual is not None else None)
+            for w in v.warnings:
+                result.setdefault("guardrail_warnings", []).append(_trip_payload(w))
+            if v.outcome == "halt":
+                t = v.primary
+                append_event(execution_id=body.execution_id, workflow_id=body.workflow_id,
+                             event_type=CompEventType.GuardrailTripped.value,
+                             agent_id=body.agent_id, payload=_trip_payload(t))
+                result["guardrail_halt"] = {
+                    "guardrail": t.guardrail, "reason": t.reason,
+                    "rollback": _halt(body.execution_id, body.workflow_id, body.agent_id, t)}
     return result
 
 
@@ -834,5 +1086,6 @@ def coordinator_health():
         "status": "ok",
         "service": "a2a-mesh-compensation-coordinator",
         "sits_on": "execution-ledger",
-        "version": "1.0.0",
+        "guardrails": "G-01 to G-07",
+        "version": "1.1.0",
     }
