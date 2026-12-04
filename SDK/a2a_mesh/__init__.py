@@ -48,4 +48,4 @@ __all__ = [
     "current_workflow",
     "MeshError", "StepBlocked", "WorkflowHalted", "ApprovalPending",
 ]
-__version__ = "0.2.0"
+__version__ = "0.3.0"

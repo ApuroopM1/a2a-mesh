@@ -3,6 +3,7 @@
 
 import contextvars
 import functools
+import os
 import time
 import uuid
 from typing import Any, Callable, Optional, Union
@@ -73,12 +74,16 @@ class Mesh:
     wait_for_approval_s  how long a step waits for a human approval (default 15 min).
                          If nobody decides in time, the run is rolled back.
     http                 an httpx.Client to use (tests pass a TestClient)
+    api_key              API key when the coordinator has auth on
+                         (default: the A2A_API_KEY environment variable)
     """
 
     def __init__(self, base_url: str = "http://127.0.0.1:8100", policy_id: str = "allow_all",
                  guardrails: Optional[str] = None, wait_for_approval_s: float = 900,
                  poll_s: float = 2.0, timeout_s: float = 10.0,
-                 http: Optional[httpx.Client] = None):
+                 http: Optional[httpx.Client] = None, api_key: Optional[str] = None):
+        key = api_key if api_key is not None else os.getenv("A2A_API_KEY")
+        self._headers = {"Authorization": f"Bearer {key}"} if key else {}
         self.policy_id = policy_id
         self.guardrails = guardrails
         self.wait_for_approval_s = wait_for_approval_s
@@ -86,10 +91,35 @@ class Mesh:
         self.http = http or httpx.Client(base_url=base_url.rstrip("/"), timeout=timeout_s)
 
     def _post(self, path: str, json: Optional[dict] = None) -> httpx.Response:
-        return self.http.post(path, json=json or {})
+        r = self.http.post(path, json=json or {}, headers=self._headers)
+        self._check_auth(r)
+        return r
 
     def _get(self, path: str) -> httpx.Response:
-        return self.http.get(path)
+        r = self.http.get(path, headers=self._headers)
+        self._check_auth(r)
+        return r
+
+    def post(self, path: str, json: Optional[dict] = None) -> httpx.Response:
+        """Call any coordinator endpoint (with your API key), e.g.
+        mesh.post("/guardrails", {...}) to publish a guardrail set."""
+        return self._post(path, json)
+
+    def get(self, path: str) -> httpx.Response:
+        return self._get(path)
+
+    @staticmethod
+    def _check_auth(r: httpx.Response) -> None:
+        if r.status_code not in (401, 403):
+            return
+        try:
+            detail = r.json().get("detail")
+        except Exception:
+            detail = None
+        # a 403 from a guardrail block is normal; only auth refusals stop here
+        if r.status_code == 401 or (isinstance(detail, str) and detail.startswith("role '")):
+            raise MeshError(f"A2A-Mesh refused the request ({r.status_code}): {detail}. "
+                            "Set api_key=... or the A2A_API_KEY environment variable.")
 
     def workflow(self, workflow_id: str) -> "Workflow":
         return Workflow(self, workflow_id)

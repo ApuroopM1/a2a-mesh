@@ -7,6 +7,8 @@
 #        py -m pip install -e SDK
 # 3. Run this file (another terminal):
 #        py Examples/quickstart.py
+#    If the coordinator has auth on (A2A_AUTH=on), set an admin key first:
+#        $env:A2A_API_KEY = "<your key>"
 #
 # You will see three runs of a small "book a trip" workflow:
 #   A. everything works                  -> completed
@@ -51,8 +53,8 @@ def take_payment(trip, fail=False):
 
 def setup(mesh: Mesh) -> None:
     """Publish an allow-all policy and a guardrail set with a 250 budget."""
-    mesh.http.post("/policy", json={"policy_id": "allow_all", "version": 1, "rules": []})
-    r = mesh.http.post("/guardrails", json={
+    mesh.post("/policy", {"policy_id": "allow_all", "version": 1, "rules": []})
+    r = mesh.post("/guardrails", {
         "set_id": "quickstart_budget", "mode": "enforce",
         "guardrails": {"budget": {"max_cost": 250}}})
     if r.status_code not in (200, 409):     # 409: already published, fine
@@ -86,6 +88,7 @@ def main(mesh: Mesh) -> dict:
 
     print("\nC. Budget guardrail (max 250): the 300 payment is blocked before it runs")
     budget_mesh = Mesh(http=mesh.http, policy_id=mesh.policy_id, guardrails="quickstart_budget")
+    budget_mesh._headers = mesh._headers         # same API key
     try:
         with budget_mesh.workflow("book_trip") as wf:
             book_flight("C")

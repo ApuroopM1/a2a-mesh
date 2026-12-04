@@ -39,6 +39,9 @@ import SRC.Application.guardrail_service as guardrails
 # Phase 1 durability: leases so only one worker drives a run.
 import SRC.Application.lease_service as lease_service
 
+# Phase 3: API keys, roles and tenant isolation (off unless A2A_AUTH=on).
+import SRC.Application.auth_service as auth_service
+
 
 # ------------------------------------------------------------------
 # PHASE 1 DURABILITY SETTINGS (all overridable by environment variables)
@@ -593,9 +596,13 @@ def _sweep_expired() -> list[dict[str, Any]]:
 def get_approvals(status: str = "pending"):
     """Runs waiting for approval. Expired ones are rolled back first."""
     swept = _sweep_expired()
+    t = auth_service.current_tenant()
     pending = [{"execution_id": p.execution_id, "step": p.step, "cost": p.spec.cost,
                 "approvers": p.approvers, "reason": p.reason, "expires_at": p.expires_at}
-               for p in guardrails.pending_approvals()]
+               for p in guardrails.pending_approvals()
+               if t is None or _tenant_of(p.execution_id) == t]
+    if t is not None:
+        swept = [x for x in swept if _tenant_of(x["execution_id"]) == t]
     return {"pending": pending, "expired_and_rolled_back": swept}
 
 
@@ -967,6 +974,9 @@ def api_executions(limit: int = 50):
             seen[eid]["status"] = "failed" if et == "AgentFailed" else "halted"
     for v in seen.values():
         v.pop("_final", None)
+    t = auth_service.current_tenant()
+    if t is not None:
+        order = [e for e in order if _tenant_of(e) == t]
     return {"executions": [seen[e] for e in order[:limit]]}
 
 
@@ -1033,6 +1043,8 @@ _CONSOLE_HTML = """<!doctype html>
 <body>
 <header><b>A2A Mesh</b><span>Rollback Dashboard</span><span class="sp"></span>
  <span class="muted" id="updated">loading...</span>
+ <span class="muted" id="tenant"></span>
+ <button class="ghost" onclick="setKey()">API key</button>
  <button class="ghost" onclick="runRecover()">Run recovery</button></header>
 <div class="tiles" id="tiles"></div>
 <div class="grid">
@@ -1053,10 +1065,17 @@ const pill=s=>`<span class="pill s-${esc(s)}">${esc(String(s).split('_').join(' 
 const short=id=>esc(String(id).slice(0,8));
 const ago=t=>{if(!t)return'';const s=(Date.now()-new Date(t).getTime())/1000;
   return s<60?Math.round(s)+'s ago':s<3600?Math.round(s/60)+'m ago':Math.round(s/3600)+'h ago'};
-async function j(url,opt){const r=await fetch(url,opt);return r.json();}
+let KEY='';try{KEY=localStorage.getItem('a2a_key')||'';}catch(e){}
+function setKey(){const k=prompt('A2A-Mesh API key (leave empty if auth is off):',KEY);if(k===null)return;
+  KEY=k.trim();try{localStorage.setItem('a2a_key',KEY);}catch(e){}load();}
+async function j(url,opt){opt=opt||{};opt.headers=Object.assign({},opt.headers||{},KEY?{'Authorization':'Bearer '+KEY}:{});
+  const r=await fetch(url,opt);
+  if(r.status===401){document.getElementById('updated').textContent='API key needed';throw new Error('401');}
+  if(r.status===403){const d=await r.json();alert(d.detail||'not allowed');throw new Error('403');}
+  return r.json();}
 
 async function load(){
-  let d; try{d=await j('/api/dashboard');}catch(e){document.getElementById('updated').textContent='offline';return;}
+  let d; try{d=await j('/api/dashboard');}catch(e){if(e.message!=='401')document.getElementById('updated').textContent='offline';return;}
   const c=d.counts, rb=d.rollback;
   const tiles=[['Runs',d.total,''],['Completed',c.completed||0,'ok'],['Compensated',c.compensated||0,''],
     ['Compensation failed',c.compensation_failed||0,(c.compensation_failed?'bad':'')],
@@ -1086,6 +1105,7 @@ async function load(){
   document.getElementById('trips').innerHTML=d.trips.length?'<table><tr><th>When</th><th>Guardrail</th><th>Step</th><th>Action</th><th>Reason</th></tr>'+
     d.trips.map(t=>`<tr class="click" onclick="select('${esc(t.execution_id)}')"><td>${ago(t.at)}</td><td>${esc(t.guardrail)}</td><td>${esc(t.agent)}</td><td>${esc(t.action)}</td><td>${esc(t.reason)}</td></tr>`).join('')+'</table>'
     :'<div class="empty">No guardrail trips.</div>';
+  document.getElementById('tenant').textContent=d.tenant&&d.tenant!=='all'?'tenant: '+d.tenant:'';
   document.getElementById('updated').textContent='updated '+new Date().toLocaleTimeString();
 }
 function evClass(t){return /Failed|Tripped|Halted|Blocked/.test(t)?'ev-bad':/Compensated|Completed|Fired|Approved/.test(t)?'ev-ok':/Intent|Requested/.test(t)?'ev-warn':''}
@@ -1398,13 +1418,15 @@ def _all_execution_ids(page: int = 1000) -> list[str]:
         start += page
 
 
-def recover_all() -> dict[str, Any]:
+def recover_all(tenant: Optional[str] = None) -> dict[str, Any]:
     """Run after a crash or restart. For every execution in the ledger:
       - stuck mid-rollback  -> finish the rollback (idempotent undos)
       - waiting on approval -> rebuild its guardrail state so /approvals sees it
     Runs another worker is driving are skipped, not touched."""
     recovered, failed, busy, rebuilt = [], [], [], []
     for eid in _all_execution_ids():
+        if tenant is not None and _tenant_of(eid) != tenant:
+            continue
         types_ = [e.event_type for e in get_events(eid)]
         if not types_ or any(t in types_ for t in _TERMINAL):
             continue
@@ -1430,8 +1452,9 @@ def recover_all() -> dict[str, Any]:
 
 @app.post("/recover")
 def post_recover():
-    """Finish every rollback a crash left half done. Safe to call any time."""
-    return recover_all()
+    """Finish every rollback a crash left half done. Safe to call any time.
+    With auth on, a tenant admin recovers only that tenant's runs."""
+    return recover_all(auth_service.current_tenant())
 
 
 if os.getenv("A2A_RECOVER_ON_STARTUP", "0") == "1":
@@ -1448,7 +1471,9 @@ if os.getenv("A2A_RECOVER_ON_STARTUP", "0") == "1":
 @app.get("/alerts")
 def get_alerts(limit: int = 50):
     """Recent operator alerts (compensation failures), newest first."""
-    return {"alerts": list(reversed(_ALERTS[-limit:])), "webhook": bool(ALERT_WEBHOOK_URL)}
+    t = auth_service.current_tenant()
+    items = [a for a in _ALERTS if t is None or _tenant_of(a["execution_id"]) == t]
+    return {"alerts": list(reversed(items[-limit:])), "webhook": bool(ALERT_WEBHOOK_URL)}
 
 
 # ---- GET /execution/{id}: replace the ledger's version so it knows the new states
@@ -1600,9 +1625,14 @@ def api_dashboard(limit_rows: int = 3000, runs: int = 40):
                           "guardrail": pl.get("guardrail"), "action": pl.get("action"),
                           "reason": pl.get("reason")})
 
+    t = auth_service.current_tenant()
+    if t is not None:
+        order = [e for e in order if _tenant_of(e) == t]
+        trips = [x for x in trips if _tenant_of(x["execution_id"]) == t]
     counts: dict[str, int] = {}
     run_list, attention, durations = [], [], []
-    pending = {(p.execution_id, p.step) for p in guardrails.pending_approvals()}
+    pending = {(p.execution_id, p.step) for p in guardrails.pending_approvals()
+               if t is None or _tenant_of(p.execution_id) == t}
     waiting = {e for e, _ in pending}
     for eid in order:
         rows = list(reversed(per[eid]))                 # oldest first
@@ -1636,14 +1666,17 @@ def api_dashboard(limit_rows: int = 3000, runs: int = 40):
     durations.sort()
     approvals = [{"execution_id": p.execution_id, "step": p.step, "reason": p.reason,
                   "approvers": p.approvers, "expires_at": p.expires_at}
-                 for p in guardrails.pending_approvals()]
+                 for p in guardrails.pending_approvals()
+                 if t is None or _tenant_of(p.execution_id) == t]
     return {
         "total": len(order), "counts": counts,
         "rollback": {"compensated": done, "not_finished": bad,
                      "success_rate": round(100.0 * done / (done + bad), 1) if (done + bad) else None,
                      "median_seconds": durations[len(durations) // 2] if durations else None},
         "attention": attention[:20], "approvals": approvals, "runs": run_list, "trips": trips,
-        "alerts": list(reversed(_ALERTS[-20:])),
+        "alerts": [a for a in reversed(_ALERTS[-50:])
+                   if t is None or _tenant_of(a["execution_id"]) == t][:20],
+        "tenant": t or "all",
     }
 
 
@@ -1670,3 +1703,55 @@ def api_run(execution_id: str):
                         "agent": e.agent_id, "at": e.created_at,
                         "detail": _detail_of(e.event_type, e.payload)}
                        for i, e in enumerate(events)]}
+
+
+# ================================================================
+# PHASE 3: TENANTS. Every execution is bound to the tenant that started it.
+# ================================================================
+_TENANT_CACHE: dict[str, str] = {}
+
+
+def _tenant_of(execution_id: str) -> Optional[str]:
+    """The tenant that owns an execution ('default' for runs from before
+    auth), or None if the execution does not exist."""
+    t = _TENANT_CACHE.get(execution_id)
+    if t is not None:
+        return t
+    try:
+        events = get_events(execution_id)
+    except Exception:
+        return None
+    if not events:
+        return None
+    t = auth_service.DEFAULT_TENANT
+    for e in events[:5]:
+        if e.event_type == "TenantBound":
+            t = (e.payload or {}).get("tenant") or t
+            break
+    _TENANT_CACHE[execution_id] = t
+    return t
+
+
+app.router.routes = [
+    r for r in app.router.routes
+    if not (getattr(r, "path", None) == "/execute" and "POST" in getattr(r, "methods", set()))
+]
+
+
+class _ExecuteIn(BaseModel):
+    workflow_id: str
+
+
+@app.post("/execute")
+def post_execute_bound(body: _ExecuteIn):
+    """Start an execution and bind it to the caller's tenant."""
+    execution_id = create_execution(body.workflow_id)
+    tenant = auth_service.tenant_for_new_runs()
+    append_event(execution_id=execution_id, workflow_id=body.workflow_id,
+                 event_type="TenantBound", agent_id=None, payload={"tenant": tenant})
+    _TENANT_CACHE[execution_id] = tenant
+    return {"execution_id": execution_id, "workflow_id": body.workflow_id,
+            "status": "running", "tenant": tenant}
+
+
+app.add_middleware(auth_service.AuthMiddleware, tenant_of=_tenant_of)
