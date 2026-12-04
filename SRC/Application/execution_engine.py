@@ -61,7 +61,11 @@ _ALERTS: list[dict[str, Any]] = []
 
 
 def _http_post(url: str, json: Optional[dict] = None, headers: Optional[dict] = None):
-    """Every outbound do/undo call goes through here (one place to test)."""
+    """Every outbound do/undo call goes through here (one place to test).
+    demo:// URLs are the live demo's pretend services, answered in-process."""
+    if url.startswith("demo://"):
+        from SRC.Application import demo_service
+        return demo_service.undo_call(url, json, headers)
     return httpx.post(url, json=json or {}, headers=headers or {}, timeout=UNDO_TIMEOUT_S)
 
 
@@ -1752,6 +1756,21 @@ def post_execute_bound(body: _ExecuteIn):
     _TENANT_CACHE[execution_id] = tenant
     return {"execution_id": execution_id, "workflow_id": body.workflow_id,
             "status": "running", "tenant": tenant}
+
+
+# ================================================================
+# PUBLIC LIVE DEMO: /demo (landing page) and /demo/runs (open, rate limited)
+# ================================================================
+from SRC.Application import demo_service as _demo  # noqa: E402
+
+app.include_router(_demo.router)
+_DEMO_PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "demo_page.html")
+
+
+@app.get("/demo", response_class=_HTMLResponse)
+def demo_page():
+    with open(_DEMO_PAGE, encoding="utf-8") as f:
+        return f.read()
 
 
 app.add_middleware(auth_service.AuthMiddleware, tenant_of=_tenant_of)

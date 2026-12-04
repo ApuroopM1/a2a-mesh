@@ -39,6 +39,8 @@ _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4
 
 # Paths anyone may call (health and the dashboard page itself; its data needs a key)
 OPEN_PATHS = {"/", "/coordinator", "/console", "/docs", "/openapi.json", "/redoc"}
+# The public live demo runs inside its own "demo" tenant with an internal key
+OPEN_PREFIXES = ("/demo",)
 
 # POST paths by required role (first matching prefix wins); every other POST needs "agent"
 POST_ROLES = [
@@ -167,7 +169,7 @@ class AuthMiddleware:
         if scope["type"] != "http" or not CONFIG.enabled:
             return await self.app(scope, receive, send)
         path, method = scope.get("path", "/"), scope.get("method", "GET")
-        if path in OPEN_PATHS:
+        if path in OPEN_PATHS or path.startswith(OPEN_PREFIXES):
             return await self.app(scope, receive, send)
 
         headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}

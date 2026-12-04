@@ -1,0 +1,415 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A2A-Mesh: undo for AI agent workflows</title>
+<meta name="description" content="When an AI agent fails halfway, A2A-Mesh puts everything back. Live demo on the real engine.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{
+  --paper:#F2F4F7; --paper-2:#E6EAF0; --ink:#14213D; --ink-2:#4A5672; --rule:#C9D0DC;
+  --fwd:#2457D6; --fwd-soft:#DCE6FB; --undo:#C2185B; --undo-soft:#F8DCE8;
+  --guard:#B7791F; --guard-soft:#F6EAD3; --ok:#1E7F5C; --ok-soft:#DDF1E8;
+  --sans:"Archivo",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,Consolas,monospace;
+  --wide:"wdth" 125; --narrow:"wdth" 100;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--sans);
+  font-variation-settings:var(--narrow);font-size:17px;line-height:1.55;-webkit-font-smoothing:antialiased}
+a{color:var(--fwd)} a:hover{color:var(--ink)}
+:focus-visible{outline:3px solid var(--fwd);outline-offset:3px}
+.wrap{max-width:1120px;margin:0 auto;padding:0 28px}
+.measure{max-width:64ch}
+
+/* header */
+.top{display:flex;align-items:center;gap:28px;padding-top:22px;padding-bottom:22px}
+.mark{font-weight:800;font-variation-settings:var(--wide);font-size:19px;letter-spacing:-.01em;text-decoration:none;color:var(--ink)}
+.mark span{color:var(--undo)}
+.top nav{display:flex;gap:22px;margin-left:auto;font-size:15px}
+.top nav a{color:var(--ink-2);text-decoration:none} .top nav a:hover{color:var(--ink)}
+.top nav a.btn,.top nav a.btn:hover{color:#fff}
+.btn{display:inline-block;border:2px solid var(--ink);background:var(--ink);color:#fff;
+  padding:10px 18px;font:600 15px/1 var(--sans);text-decoration:none;cursor:pointer;border-radius:2px}
+.btn:hover{background:var(--fwd);border-color:var(--fwd);color:#fff}
+.btn.quiet{background:transparent;color:var(--ink)} .btn.quiet:hover{background:var(--ink);color:#fff;border-color:var(--ink)}
+
+/* hero */
+.hero{padding-top:56px;padding-bottom:36px}
+.hero h1{font-variation-settings:var(--wide);font-weight:800;font-size:clamp(38px,6.2vw,76px);
+  line-height:.98;letter-spacing:-.025em;margin:0 0 26px;max-width:15ch}
+.hero h1 .back{white-space:nowrap;color:var(--undo);text-decoration:line-through;text-decoration-thickness:.08em}
+.hero p{font-size:20px;color:var(--ink-2);margin:0 0 30px}
+.hero .ctas{display:flex;gap:12px;flex-wrap:wrap}
+
+/* demo */
+.demo{background:#fff;border-top:3px solid var(--ink);border-bottom:1px solid var(--rule);margin:30px 0 0;padding:34px 0 40px}
+.demo h2{font-variation-settings:var(--wide);font-weight:750;font-size:28px;margin:0 0 6px;letter-spacing:-.01em}
+.demo .lede{color:var(--ink-2);margin:0 0 22px}
+.picker{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:28px}
+.picker button{font:600 15px/1 var(--sans);padding:12px 16px;border:1.5px solid var(--rule);background:var(--paper);
+  color:var(--ink);cursor:pointer;border-radius:2px}
+.picker button:hover{border-color:var(--ink)}
+.picker button[aria-pressed="true"]{background:var(--ink);color:#fff;border-color:var(--ink)}
+.picker button:disabled{opacity:.45;cursor:not-allowed}
+
+/* the track: forward left to right, undo right to left */
+.track{position:relative;display:grid;grid-template-columns:repeat(4,1fr);gap:0;margin:8px 0 10px;padding:26px 0 30px}
+.lane{position:absolute;left:12.5%;right:12.5%;height:4px;background:var(--paper-2)}
+.lane.fwd{top:52px} .lane.back{top:64px;background:transparent}
+.lane i{position:absolute;top:0;bottom:0;display:block;transition:width .5s ease}
+.lane.fwd i{left:0;background:var(--fwd)}
+.lane.back i{right:0;background:var(--undo);transition:width .5s ease,right .3s ease}
+.lane.back i.on::before{content:"";position:absolute;left:-7px;top:-5px;border:7px solid transparent;border-right-color:var(--undo);border-left:0}
+.station{position:relative;text-align:center;padding:0 8px}
+.dot{width:46px;height:46px;margin:9px auto 22px;border-radius:50%;border:3px solid var(--rule);background:#fff;position:relative;z-index:1;
+  display:grid;place-items:center;font:700 15px/1 var(--sans);color:var(--ink-2);transition:background .3s,border-color .3s}
+.station .name{font-weight:700;font-variation-settings:"wdth" 110;font-size:16px}
+.station .state{font-size:14px;color:var(--ink-2);min-height:2.6em}
+.s-running .dot{border-color:var(--fwd);animation:pulse 1s ease-in-out infinite}
+.s-done .dot{background:var(--fwd);border-color:var(--fwd);color:#fff}
+.s-failed .dot{border-color:var(--undo);color:var(--undo)}
+.s-blocked .dot{background:var(--guard-soft);border-color:var(--guard);color:var(--guard)}
+.s-waiting .dot{border-color:var(--guard);border-style:dashed;animation:pulse 1.4s ease-in-out infinite}
+.s-refused .dot{border-color:var(--guard);color:var(--guard)}
+.s-undoing .dot{border-color:var(--undo);animation:pulse .8s ease-in-out infinite}
+.s-undone .dot{background:var(--undo);border-color:var(--undo);color:#fff}
+.s-undone .name{text-decoration:line-through;text-decoration-color:var(--undo);text-decoration-thickness:2px}
+.s-undo_failed .dot{border-color:var(--undo);border-style:dashed}
+.s-failed .state,.s-undone .state,.s-undoing .state{color:var(--undo)}
+.s-blocked .state,.s-waiting .state,.s-refused .state{color:var(--guard)}
+.s-done .state{color:var(--fwd)}
+@keyframes pulse{50%{box-shadow:0 0 0 8px rgba(36,87,214,.12)}}
+
+.status{font-size:19px;font-weight:600;margin:4px 0 18px;min-height:1.6em}
+.status.good{color:var(--ok)} .status.back{color:var(--undo)} .status.wait{color:var(--guard)}
+.notes{margin:0 0 22px;padding:0;list-style:none;color:var(--ink-2)}
+.notes li{padding:2px 0}
+.ask{display:none;border-left:4px solid var(--guard);background:var(--guard-soft);padding:14px 18px;margin:0 0 22px}
+.ask.on{display:block}
+.ask p{margin:0 0 10px;font-weight:600}
+.ask .btn{margin-right:8px}
+
+.panes{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:28px}
+.pane h3{font-size:15px;font-weight:700;margin:0 0 8px;color:var(--ink-2)}
+.world{list-style:none;margin:0;padding:0;border-top:1px solid var(--rule)}
+.world li{padding:9px 0;border-bottom:1px solid var(--rule);display:flex;justify-content:space-between;gap:12px}
+.world li .tag{font-size:13px;color:var(--ink-2)}
+.world li.gone{color:var(--undo)} .world li.gone .what{text-decoration:line-through}
+.world li.gone .tag{color:var(--undo)}
+.world .empty{color:var(--ink-2)}
+.tape{font:13px/1.6 var(--mono);background:var(--paper);border:1px solid var(--rule);padding:12px 14px;height:260px;overflow:auto}
+.tape div{display:grid;grid-template-columns:2.2em 1fr auto;gap:10px}
+.tape .n{color:#8A93A6} .tape .h{color:#8A93A6}
+.tape .k-undo{color:var(--undo)} .tape .k-guard{color:var(--guard)} .tape .k-ok{color:var(--ok)} .tape .k-fail{color:var(--undo);font-weight:500}
+.meta{font-size:13px;color:var(--ink-2);margin-top:14px}
+
+/* sections */
+section.block{padding:64px 0;border-bottom:1px solid var(--rule)}
+section.block h2{font-variation-settings:var(--wide);font-weight:780;font-size:clamp(26px,3.4vw,38px);line-height:1.05;
+  letter-spacing:-.015em;margin:0 0 18px;max-width:22ch}
+.steps3{list-style:none;counter-reset:s;margin:30px 0 0;padding:0;display:grid;grid-template-columns:repeat(3,1fr);gap:34px}
+.steps3 li{counter-increment:s;border-top:3px solid var(--ink);padding-top:14px}
+.steps3 li::before{content:counter(s);font-variation-settings:var(--wide);font-weight:800;font-size:30px;display:block;margin-bottom:6px}
+.steps3 li:last-child{border-top-color:var(--undo)} .steps3 li:last-child::before{color:var(--undo)}
+.steps3 h3{margin:0 0 6px;font-size:18px}
+.steps3 p{margin:0;color:var(--ink-2)}
+table.proof{border-collapse:collapse;width:100%;max-width:760px;margin:24px 0 16px;font-size:17px}
+table.proof td{padding:11px 0;border-bottom:1px solid var(--rule)}
+table.proof td:last-child{text-align:right;font-weight:700;font-variant-numeric:tabular-nums}
+table.proof tr.key td{color:var(--ok)}
+dl.guards{display:grid;grid-template-columns:auto 1fr;gap:0 28px;margin:24px 0 0;max-width:820px}
+dl.guards dt{font-weight:800;font-variation-settings:"wdth" 112;padding:12px 0;border-bottom:1px solid var(--rule);color:var(--guard)}
+dl.guards dd{margin:0;padding:12px 0;border-bottom:1px solid var(--rule)}
+dl.guards dd b{display:block}
+pre.code{font:14px/1.65 var(--mono);background:var(--ink);color:#E6ECF7;padding:22px 24px;overflow:auto;border-radius:2px;max-width:820px}
+pre.code .c{color:#93A1BD} pre.code .k{color:#9DB8FF} pre.code .u{color:#FF9EC4}
+.beside{display:grid;grid-template-columns:1fr 1fr;gap:34px;margin-top:22px;max-width:900px}
+.beside div{border-left:4px solid var(--rule);padding-left:16px}
+.beside div.us{border-left-color:var(--undo)}
+.beside h3{margin:0 0 6px;font-size:18px}
+.beside p{margin:0;color:var(--ink-2)}
+.cta{padding:72px 0}
+.cta h2{font-variation-settings:var(--wide);font-weight:800;font-size:clamp(30px,4.4vw,52px);line-height:1;letter-spacing:-.02em;margin:0 0 16px;max-width:18ch}
+footer{padding:28px 0 40px;color:var(--ink-2);font-size:15px;border-top:1px solid var(--rule)}
+footer .wrap{display:flex;flex-wrap:wrap;gap:10px 26px}
+
+@media (max-width:820px){
+  .panes,.steps3,.beside{grid-template-columns:1fr}
+  .top nav a:not(.btn){display:none}
+  .track{grid-template-columns:1fr;gap:6px;padding:4px 0}
+  .lane{display:none}
+  .station{display:grid;grid-template-columns:52px 1fr;text-align:left;align-items:center;gap:12px}
+  .dot{margin:0}
+  .station .state{min-height:0}
+}
+@media (prefers-reduced-motion:reduce){
+  *{animation:none!important;transition:none!important;scroll-behavior:auto!important}
+}
+</style>
+</head>
+<body>
+<header class="wrap top">
+  <a class="mark" href="#">A2A<span>-</span>Mesh</a>
+  <nav aria-label="Main">
+    <a href="#demo">Live demo</a>
+    <a href="#how">How it works</a>
+    <a href="#proof">Proof</a>
+    <a href="https://github.com/ApuroopM1/a2a-mesh">GitHub</a>
+    <a class="btn" href="#pilot">Run a pilot</a>
+  </nav>
+</header>
+
+<main>
+<div class="wrap hero">
+  <h1>Step 3 failed. <span class="back">Steps 2 and 1</span> are already undone.</h1>
+  <p class="measure">AI agents now book, charge, update and send things in real systems. When one fails halfway,
+  the work it already did stays behind. A2A-Mesh checks every step before it runs, and when anything goes
+  wrong it undoes the finished steps, newest first, even if it crashes mid-way.</p>
+  <div class="ctas">
+    <a class="btn" href="#demo">Try the live demo</a>
+    <a class="btn quiet" href="#how">See how it works</a>
+  </div>
+</div>
+
+<section class="demo" id="demo" aria-labelledby="demo-title">
+  <div class="wrap">
+    <h2 id="demo-title">Break a trip booking and watch it put things back</h2>
+    <p class="lede measure">This runs on the real A2A-Mesh engine, writing to a real ledger. Pick what should happen to a four-step booking.</p>
+    <div class="picker" role="group" aria-label="Scenario">
+      <button data-s="trip" aria-pressed="false">Book a trip</button>
+      <button data-s="declined" aria-pressed="false">Card gets declined</button>
+      <button data-s="budget" aria-pressed="false">Goes over budget</button>
+      <button data-s="approval" aria-pressed="false">Needs a human OK</button>
+      <button data-s="crash" aria-pressed="false">Crash during the undo</button>
+    </div>
+
+    <div class="track" id="track" aria-live="polite">
+      <div class="lane fwd" aria-hidden="true"><i id="fwdbar" style="width:0%"></i></div>
+      <div class="lane back" aria-hidden="true"><i id="backbar" style="width:0%"></i></div>
+    </div>
+
+    <p class="status" id="status" role="status">Pick a scenario to start.</p>
+    <div class="ask" id="ask">
+      <p>The agent wants to send the confirmation email. An email cannot be unsent. Allow it?</p>
+      <button class="btn" data-d="1">Allow</button>
+      <button class="btn quiet" data-d="0">Refuse</button>
+    </div>
+    <ul class="notes" id="notes"></ul>
+
+    <div class="panes">
+      <div class="pane">
+        <h3>In the outside world</h3>
+        <ul class="world" id="world"><li class="empty">Nothing booked or charged yet.</li></ul>
+      </div>
+      <div class="pane">
+        <h3>The ledger, as it is written</h3>
+        <div class="tape" id="tape" tabindex="0" aria-label="Ledger events"></div>
+      </div>
+    </div>
+    <p class="meta" id="meta"></p>
+  </div>
+</section>
+
+<section class="block" id="how">
+  <div class="wrap">
+    <h2>What happens when a step fails</h2>
+    <p class="measure" style="color:var(--ink-2)">Three things, for every step of every workflow.</p>
+    <ol class="steps3">
+      <li><h3>Each step comes with its undo</h3><p>A booking with its cancel, a charge with its refund, a database write with its delete. A step without an undo does not run.</p></li>
+      <li><h3>Each step is checked before it runs</h3><p>Policy and workflow guardrails: budget, how many customers or systems it touches, step order, runaway loops, time, and a human OK for anything irreversible.</p></li>
+      <li><h3>If anything fails, it is put back</h3><p>Finished steps are undone newest first. Every action is written to a tamper-evident ledger first, so a crash mid-undo is finished by recovery, and nothing is undone twice.</p></li>
+    </ol>
+  </div>
+</section>
+
+<section class="block" id="proof">
+  <div class="wrap">
+    <h2>We broke it on purpose, a thousand times</h2>
+    <p class="measure" style="color:var(--ink-2)">1,000 workflows at once, eight at a time, with failing steps, flaky and unavailable undo services, the agent process dying mid-undo, the coordinator dying mid-undo, and guardrails tripping mid-run.</p>
+    <table class="proof">
+      <tr><td>Workflows run</td><td>1,000</td></tr>
+      <tr><td>Failed, halted or blocked</td><td>763</td></tr>
+      <tr class="key"><td>Of those, rolled back completely</td><td>763 (100%)</td></tr>
+      <tr><td>Runs stuck after a crash, once recovery ran</td><td>0 of 155</td></tr>
+      <tr><td>Steps left behind</td><td>0</td></tr>
+      <tr><td>Steps undone twice</td><td>0</td></tr>
+      <tr><td>Steps run after a guardrail stopped the workflow</td><td>0</td></tr>
+      <tr><td>Broken ledger hash chains</td><td>0</td></tr>
+    </table>
+    <p class="measure" style="color:var(--ink-2);font-size:15px">The test checks itself too. With recovery switched off it reports 48 stuck runs; with idempotency switched off, 47 double undos. Both runs fail, as they should.</p>
+  </div>
+</section>
+
+<section class="block" id="guardrails">
+  <div class="wrap">
+    <h2>Seven guardrails for what a workflow does</h2>
+    <dl class="guards">
+      <dt>G-01</dt><dd><b>No undo, no run</b>A step with no way back is refused, unless a human approves it.</dd>
+      <dt>G-02</dt><dd><b>Budget</b>A step that would push the run over its spend limit is blocked before it runs.</dd>
+      <dt>G-03</dt><dd><b>Blast radius</b>Caps on customers, records and systems one run may touch.</dd>
+      <dt>G-04</dt><dd><b>Human approval</b>Irreversible steps wait for a person. No answer in time means no.</dd>
+      <dt>G-05</dt><dd><b>Step order</b>Steps that must come first, do.</dd>
+      <dt>G-06</dt><dd><b>Runaway loops</b>A step repeated too often halts the run.</dd>
+      <dt>G-07</dt><dd><b>Time limit</b>A run that takes too long is halted and put back.</dd>
+    </dl>
+  </div>
+</section>
+
+<section class="block" id="code">
+  <div class="wrap">
+    <h2>Ten lines to protect a workflow</h2>
+<pre class="code"><span class="k">from</span> a2a_mesh <span class="k">import</span> Mesh, step
+<span class="k">from</span> a2a_mesh.adapters <span class="k">import</span> stripe_refund
+
+mesh = Mesh(<span class="c">"https://your-a2a-mesh"</span>, guardrails=<span class="c">"checkout"</span>)
+
+<span class="k">@step</span>(<span class="u">undo</span>=<span class="k">lambda</span> r: release_seat(r[<span class="c">"seat"</span>]), cost=<span class="c">120</span>)
+<span class="k">def</span> book_flight(trip): ...
+
+<span class="k">@step</span>(<span class="u">undo</span>=stripe_refund(STRIPE_KEY), cost=<span class="c">300</span>)
+<span class="k">def</span> charge_card(trip): ...
+
+<span class="k">with</span> mesh.workflow(<span class="c">"book_trip"</span>):
+    book_flight(trip)
+    charge_card(trip)   <span class="c"># if this fails, the flight is released</span></pre>
+    <p class="measure" style="color:var(--ink-2)">Works with plain Python, LangGraph, any HTTP service, Stripe and SQL databases.</p>
+  </div>
+</section>
+
+<section class="block" id="where">
+  <div class="wrap">
+    <h2>It sits beside your AI gateway, not in place of it</h2>
+    <div class="beside">
+      <div><h3>Your gateway checks what an agent says</h3><p>Prompts, PII, jailbreaks, model routing and cost per call. Tools like Portkey and Prisma AIRS do this well.</p></div>
+      <div class="us"><h3>A2A-Mesh checks what a workflow does</h3><p>Which steps run, in what order, against which limits, and how every finished step is put back when the run fails.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="cta" id="pilot">
+  <div class="wrap">
+    <h2>Run it on one of your workflows</h2>
+    <p class="measure" style="color:var(--ink-2)">Looking for one team running a multi-step agent workflow against real systems. Two weeks in your sandbox, with your undo actions, and a written report of what it caught.</p>
+    <div class="ctas" style="display:flex;gap:12px;flex-wrap:wrap">
+      <a class="btn" href="https://apuroop.com">Talk to the builder</a>
+      <a class="btn quiet" href="https://github.com/ApuroopM1/a2a-mesh">Read the code</a>
+      <a class="btn quiet" href="/console">Open the operator dashboard</a>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Designed and built by Apuroop Mummaneni</span>
+    <span>Python, FastAPI, Supabase, Google Cloud Run</span>
+    <a href="https://apuroop.com">apuroop.com</a>
+    <a href="https://github.com/ApuroopM1/a2a-mesh">GitHub</a>
+  </div>
+</footer>
+
+<script>
+const STEPS=[["book_flight","Book flight","F"],["book_hotel","Book hotel","H"],["charge_card","Charge card","C"],["send_confirmation","Send confirmation","E"]];
+const WORDS={pending:"Not started",running:"Running",done:"Done",failed:"Failed",blocked:"Blocked before it ran",
+  waiting:"Waiting for your OK",refused:"Refused",undoing:"Undoing",undone:"Undone",undo_failed:"Undo failed, retrying"};
+const DONE_WORD={book_flight:"Seat booked",book_hotel:"Room booked",charge_card:"Card charged",send_confirmation:"Email sent"};
+const UNDONE_WORD={book_flight:"Seat released",book_hotel:"Room released",charge_card:"Refunded"};
+const WORLD_LABEL={seats:"Flight",rooms:"Hotel",payments:"Payment",emails:"Email"};
+const FINAL=["completed","rolled_back","error","failed","compensation_failed"];
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const $=id=>document.getElementById(id);
+let run=null,timer=null,seen={},busy=false;
+
+function buildTrack(){
+  const t=$("track");
+  t.querySelectorAll(".station").forEach(n=>n.remove());
+  STEPS.forEach(([n,l,ch])=>{
+    const d=document.createElement("div");d.className="station s-pending";d.id="st-"+n;
+    d.innerHTML=`<div class="dot" aria-hidden="true">${ch}</div><div><div class="name">${esc(l)}</div><div class="state">${WORDS.pending}</div></div>`;
+    t.appendChild(d);
+  });
+  $("fwdbar").style.width="0%";$("backbar").style.width="0%";
+}
+function setPicker(dis,active){
+  document.querySelectorAll(".picker button").forEach(b=>{b.disabled=dis;b.setAttribute("aria-pressed",b.dataset.s===active?"true":"false");});
+}
+async function start(s){
+  if(busy)return; busy=true; seen={}; setPicker(true,s); buildTrack();
+  $("notes").innerHTML="";$("tape").innerHTML="";$("meta").textContent="";$("ask").classList.remove("on");
+  renderWorld({});
+  $("status").className="status";$("status").textContent="Starting a real run...";
+  try{
+    const r=await fetch("/demo/runs",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({scenario:s})});
+    const d=await r.json();
+    if(!r.ok){$("status").textContent=d.detail||"The demo could not start. Try again in a moment.";busy=false;setPicker(false,null);return;}
+    run=d.run_id; poll();
+  }catch(e){$("status").textContent="Could not reach the engine. Check your connection and try again.";busy=false;setPicker(false,null);}
+}
+async function poll(){
+  clearTimeout(timer);
+  let d;
+  try{const r=await fetch("/demo/runs/"+run);d=await r.json();if(!r.ok)throw new Error(d.detail);}
+  catch(e){$("status").textContent=String(e.message||"Lost the run. Start a new one.");busy=false;setPicker(false,null);return;}
+  render(d);
+  if(FINAL.includes(d.status)){busy=false;setPicker(false,d.scenario);return;}
+  timer=setTimeout(poll,400);
+}
+function render(d){
+  let done=0,undone=0;
+  d.steps.forEach((s,i)=>{
+    const el=$("st-"+s.name); el.className="station s-"+s.state;
+    let w=WORDS[s.state]||s.state;
+    if(s.state==="done")w=DONE_WORD[s.name]||w;
+    if(s.state==="undone")w=UNDONE_WORD[s.name]||w;
+    el.querySelector(".state").textContent=w;
+    if(["done","undoing","undone","undo_failed"].includes(s.state))done=i+1;
+    if(s.state==="undone")undone++;
+  });
+  // forward line: from the first station to the furthest one the run reached
+  const stopAt=d.steps.findIndex(s=>["failed","blocked","refused","waiting","running"].includes(s.state));
+  const reach=Math.max(0,stopAt>=0?stopAt:done-1);
+  $("fwdbar").style.width=(reach/3*100)+"%";
+  // undo line: starts at that station and travels back one station per undo
+  const back=$("backbar");
+  back.style.right=((3-reach)/3*100)+"%";
+  back.style.width=(Math.min(undone,reach)/3*100)+"%";
+  back.classList.toggle("on",undone>0);
+  const st=$("status"); st.className="status";
+  const msg={running:"Running...",awaiting_approval:"Paused. The run is waiting for your decision.",completed:"Completed. Every step finished.",
+    rolled_back:"Rolled back. Everything it did has been put back.",crashed:"The undo crashed part way.",error:"The demo hit a problem.",
+    compensation_failed:"An undo failed and is flagged for an operator."}[d.status]||d.status;
+  st.textContent=msg;
+  if(d.status==="completed")st.classList.add("good");
+  if(["rolled_back","crashed","compensation_failed"].includes(d.status))st.classList.add("back");
+  if(d.status==="awaiting_approval")st.classList.add("wait");
+  $("ask").classList.toggle("on",d.status==="awaiting_approval");
+  $("notes").innerHTML=d.notes.map(n=>`<li>${esc(n.text)}</li>`).join("");
+  renderWorld(d.world);
+  const tape=$("tape"),atEnd=tape.scrollTop+tape.clientHeight>=tape.scrollHeight-8;
+  tape.innerHTML=d.ledger.map(l=>{
+    const k=/Compensation|Compensated/.test(l.kind)?"k-undo":/Guardrail|Approval|Halted/.test(l.kind)?"k-guard":/Failed/.test(l.kind)?"k-fail":/Completed$/.test(l.kind)&&l.kind.startsWith("Workflow")?"k-ok":"";
+    return `<div><span class="n">${l.n}</span><span class="${k}">${esc(l.text)}</span><span class="h">${esc(l.hash)}</span></div>`;}).join("");
+  if(atEnd)tape.scrollTop=tape.scrollHeight;
+  if(d.execution_id)$("meta").textContent="Ledger run "+d.execution_id+". Each line carries a hash of the one before it, so edits show.";
+}
+function renderWorld(w){
+  Object.entries(w||{}).forEach(([k,items])=>items.forEach(it=>{seen[k+"|"+it]={k,it};}));
+  const rows=Object.values(seen).map(({k,it})=>{
+    const live=(w[k]||[]).includes(it);
+    return `<li class="${live?"":"gone"}"><span class="what">${esc(it)}</span><span class="tag">${live?esc(WORLD_LABEL[k]||k):(k==="payments"?"Refunded":"Released")}</span></li>`;});
+  $("world").innerHTML=rows.length?rows.join(""):'<li class="empty">Nothing booked or charged yet.</li>';
+}
+document.querySelectorAll(".picker button").forEach(b=>b.addEventListener("click",()=>start(b.dataset.s)));
+document.querySelectorAll("#ask button").forEach(b=>b.addEventListener("click",async()=>{
+  $("ask").classList.remove("on");$("status").textContent=b.dataset.d==="1"?"Allowed. Sending...":"Refused. Putting things back...";
+  await fetch("/demo/runs/"+run+"/decision",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({approve:b.dataset.d==="1"})});
+}));
+buildTrack();
+</script>
+</body>
+</html>
