@@ -994,80 +994,125 @@ def console_page():
 
 
 _CONSOLE_HTML = """<!doctype html>
-<html><head><meta charset="utf-8"><title>A2A Mesh — Operator Console</title>
+<html><head><meta charset="utf-8"><title>A2A Mesh: Rollback Dashboard</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
- body{margin:0;font-family:system-ui,Segoe UI,Roboto,sans-serif;background:#0f172a;color:#e2e8f0}
- header{padding:14px 20px;background:#1e293b;border-bottom:1px solid #334155}
- header b{color:#5eead4}
- .wrap{display:flex;height:calc(100vh - 52px)}
- .list{width:340px;border-right:1px solid #334155;overflow:auto}
- .row{padding:10px 16px;border-bottom:1px solid #1e293b;cursor:pointer;font-size:13px}
- .row:hover{background:#1e293b}
- .row.sel{background:#334155}
- .id{font-family:monospace;color:#94a3b8;font-size:11px}
- .pill{display:inline-block;padding:1px 8px;border-radius:10px;font-size:11px;margin-top:4px}
- .compensated{background:#78350f;color:#fed7aa}
- .completed{background:#064e3b;color:#a7f3d0}
- .failed{background:#7f1d1d;color:#fecaca}
- .running{background:#1e3a5f;color:#bfdbfe}
- .detail{flex:1;padding:24px;overflow:auto}
- .badge{display:inline-block;padding:4px 12px;border-radius:6px;font-weight:600;font-size:13px}
- .verified{background:#064e3b;color:#6ee7b7}
- .tampered{background:#7f1d1d;color:#fca5a5}
- h2{margin:0 0 4px} .muted{color:#94a3b8;font-size:12px}
- table{border-collapse:collapse;margin-top:14px;width:100%}
- td,th{text-align:left;padding:4px 10px;border-bottom:1px solid #1e293b;font-size:13px}
- button{background:#0d9488;color:#fff;border:0;padding:8px 14px;border-radius:6px;cursor:pointer;margin-top:16px}
- button:hover{background:#0f766e}
- .kv{margin:2px 0}
- .refresh{float:right;font-size:11px;color:#64748b}
+ :root{--bg:#0f172a;--panel:#111c33;--line:#26344f;--text:#e2e8f0;--muted:#94a3b8;
+       --ok:#34d399;--okbg:#064e3b;--warn:#fbbf24;--warnbg:#78350f;--bad:#f87171;--badbg:#7f1d1d;
+       --info:#93c5fd;--infobg:#1e3a5f;--acc:#2dd4bf}
+ *{box-sizing:border-box} body{margin:0;font-family:system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text)}
+ header{display:flex;align-items:center;gap:14px;padding:12px 20px;background:#0b1326;border-bottom:1px solid var(--line)}
+ header b{color:var(--acc);font-size:16px} header .sp{flex:1} .muted{color:var(--muted);font-size:12px}
+ button{background:#0d9488;color:#fff;border:0;padding:6px 12px;border-radius:6px;cursor:pointer;font-size:12px}
+ button:hover{background:#0f766e} button.deny{background:#9f1239} button.deny:hover{background:#881337}
+ button.ghost{background:transparent;border:1px solid var(--line);color:var(--text)}
+ .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;padding:14px 20px}
+ .tile{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+ .tile .n{font-size:24px;font-weight:700;margin-top:2px} .tile .l{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+ .tile.bad .n{color:var(--bad)} .tile.ok .n{color:var(--ok)} .tile.warn .n{color:var(--warn)}
+ .grid{display:grid;grid-template-columns:380px 1fr;gap:14px;padding:0 20px 20px;align-items:start}
+ .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;margin-bottom:14px;overflow:hidden}
+ .card h3{margin:0;padding:10px 14px;font-size:13px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between}
+ .item{padding:8px 14px;border-bottom:1px solid #1a2741;font-size:12px}
+ .item:last-child{border-bottom:0} .click{cursor:pointer} .click:hover{background:#16233f} .sel{background:#1c2b4a}
+ .id{font-family:ui-monospace,Consolas,monospace;color:var(--muted);font-size:11px}
+ .pill{display:inline-block;padding:1px 8px;border-radius:10px;font-size:11px;font-weight:600}
+ .s-completed{background:var(--okbg);color:#a7f3d0} .s-compensated{background:#3b2f0b;color:#fde68a}
+ .s-compensation_failed{background:var(--badbg);color:#fecaca} .s-rolling_back{background:var(--warnbg);color:#fed7aa}
+ .s-halted,.s-failed{background:#4c1d24;color:#fda4af} .s-running{background:var(--infobg);color:#bfdbfe}
+ .s-awaiting_approval{background:#3b2a5f;color:#ddd6fe}
+ .empty{padding:12px 14px;color:var(--muted);font-size:12px}
+ .detail{padding:14px} .kv{font-size:13px;margin:3px 0}
+ table{border-collapse:collapse;width:100%;margin-top:10px} td,th{text-align:left;padding:5px 8px;border-bottom:1px solid #1a2741;font-size:12px;vertical-align:top}
+ th{color:var(--muted);font-weight:600} .ev-bad{color:var(--bad)} .ev-ok{color:var(--ok)} .ev-warn{color:var(--warn)}
+ .badge{display:inline-block;padding:3px 10px;border-radius:6px;font-weight:600;font-size:12px}
+ .verified{background:var(--okbg);color:#6ee7b7} .tampered{background:var(--badbg);color:#fca5a5}
+ .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px}
+ @media(max-width:900px){.grid{grid-template-columns:1fr}}
 </style></head>
 <body>
-<header><b>A2A Mesh</b> &nbsp;Operator Console <span class="refresh">auto-refresh: on</span></header>
-<div class="wrap">
-  <div class="list" id="list"></div>
-  <div class="detail" id="detail"><p class="muted">Select an execution to view its incident report.</p></div>
+<header><b>A2A Mesh</b><span>Rollback Dashboard</span><span class="sp"></span>
+ <span class="muted" id="updated">loading...</span>
+ <button class="ghost" onclick="runRecover()">Run recovery</button></header>
+<div class="tiles" id="tiles"></div>
+<div class="grid">
+ <div>
+  <div class="card"><h3>Needs attention <span class="muted" id="att-n"></span></h3><div id="attention"></div></div>
+  <div class="card"><h3>Pending approvals <span class="muted" id="appr-n"></span></h3><div id="approvals"></div></div>
+  <div class="card"><h3>Recent runs</h3><div id="runs"></div></div>
+ </div>
+ <div>
+  <div class="card"><h3>Run detail</h3><div class="detail" id="detail"><span class="muted">Select a run to see its timeline.</span></div></div>
+  <div class="card"><h3>Recent guardrail trips</h3><div id="trips"></div></div>
+ </div>
 </div>
 <script>
 let selected=null;
-async function loadList(){
-  const r=await fetch('/api/executions'); const d=await r.json();
-  const el=document.getElementById('list'); el.innerHTML='';
-  d.executions.forEach(x=>{
-    const div=document.createElement('div');
-    div.className='row'+(x.execution_id===selected?' sel':'');
-    div.innerHTML=`<div class="id">${x.execution_id.slice(0,18)}…</div>
-      <span class="pill ${x.status}">${x.status}</span>`;
-    div.onclick=()=>{selected=x.execution_id;loadDetail(x.execution_id);loadList();};
-    el.appendChild(div);
-  });
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const pill=s=>`<span class="pill s-${esc(s)}">${esc(String(s).split('_').join(' '))}</span>`;
+const short=id=>esc(String(id).slice(0,8));
+const ago=t=>{if(!t)return'';const s=(Date.now()-new Date(t).getTime())/1000;
+  return s<60?Math.round(s)+'s ago':s<3600?Math.round(s/60)+'m ago':Math.round(s/3600)+'h ago'};
+async function j(url,opt){const r=await fetch(url,opt);return r.json();}
+
+async function load(){
+  let d; try{d=await j('/api/dashboard');}catch(e){document.getElementById('updated').textContent='offline';return;}
+  const c=d.counts, rb=d.rollback;
+  const tiles=[['Runs',d.total,''],['Completed',c.completed||0,'ok'],['Compensated',c.compensated||0,''],
+    ['Compensation failed',c.compensation_failed||0,(c.compensation_failed?'bad':'')],
+    ['Rolling back',c.rolling_back||0,(c.rolling_back?'warn':'')],['Awaiting approval',c.awaiting_approval||0,''],
+    ['Rollback success',rb.success_rate==null?'n/a':rb.success_rate+'%',(rb.success_rate===100?'ok':(rb.success_rate==null?'':'warn'))],
+    ['Median rollback',rb.median_seconds==null?'n/a':rb.median_seconds+'s','']];
+  document.getElementById('tiles').innerHTML=tiles.map(t=>`<div class="tile ${t[2]}"><div class="l">${t[0]}</div><div class="n">${esc(t[1])}</div></div>`).join('');
+  document.getElementById('att-n').textContent=d.attention.length||'';
+  document.getElementById('attention').innerHTML=d.attention.length?d.attention.map(a=>`
+    <div class="item"><div class="row">${pill(a.status)}<span class="id click" onclick="select('${esc(a.execution_id)}')">${short(a.execution_id)}</span>
+      <span class="muted">${ago(a.at)}</span></div>
+      <div class="muted" style="margin-top:4px">${esc(a.reason)}</div>
+      <div class="row"><button onclick="retry('${esc(a.execution_id)}')">Retry rollback</button>
+      <button class="ghost" onclick="select('${esc(a.execution_id)}')">Open</button></div></div>`).join('')
+    :'<div class="empty">Nothing needs attention.</div>';
+  document.getElementById('appr-n').textContent=d.approvals.length||'';
+  document.getElementById('approvals').innerHTML=d.approvals.length?d.approvals.map(p=>`
+    <div class="item"><div class="row"><b>${esc(p.step)}</b><span class="id click" onclick="select('${esc(p.execution_id)}')">${short(p.execution_id)}</span></div>
+      <div class="muted">${esc(p.reason)} &middot; expires ${new Date(p.expires_at*1000).toLocaleTimeString()}</div>
+      <div class="row"><button onclick="decide('${esc(p.execution_id)}','${esc(p.step)}',true)">Approve</button>
+      <button class="deny" onclick="decide('${esc(p.execution_id)}','${esc(p.step)}',false)">Deny</button></div></div>`).join('')
+    :'<div class="empty">No approvals waiting.</div>';
+  document.getElementById('runs').innerHTML=d.runs.length?d.runs.map(r=>`
+    <div class="item click ${r.execution_id===selected?'sel':''}" onclick="select('${esc(r.execution_id)}')">
+      <div class="row">${pill(r.status)}<span class="id">${short(r.execution_id)}</span><span class="muted">${r.events} events &middot; ${ago(r.at)}</span></div></div>`).join('')
+    :'<div class="empty">No runs yet.</div>';
+  document.getElementById('trips').innerHTML=d.trips.length?'<table><tr><th>When</th><th>Guardrail</th><th>Step</th><th>Action</th><th>Reason</th></tr>'+
+    d.trips.map(t=>`<tr class="click" onclick="select('${esc(t.execution_id)}')"><td>${ago(t.at)}</td><td>${esc(t.guardrail)}</td><td>${esc(t.agent)}</td><td>${esc(t.action)}</td><td>${esc(t.reason)}</td></tr>`).join('')+'</table>'
+    :'<div class="empty">No guardrail trips.</div>';
+  document.getElementById('updated').textContent='updated '+new Date().toLocaleTimeString();
 }
-async function loadDetail(id){
-  const el=document.getElementById('detail'); el.innerHTML='<p class="muted">Loading…</p>';
-  const r=await fetch('/api/incident/'+id); const d=await r.json();
-  const t=await (await fetch('/api/timeline/'+id)).json();
-  const badge=d.record_integrity==='VERIFIED'
-     ?'<span class="badge verified">● RECORD VERIFIED</span>'
-     :'<span class="badge tampered">● TAMPERED</span>';
-  let rows=t.events.map(e=>`<tr><td>${e.seq}</td><td>${e.event}</td><td>${e.agent||''}</td></tr>`).join('');
-  el.innerHTML=`<h2>Incident</h2><div class="id muted">${id}</div><br>${badge}
-    <div style="margin-top:16px">
-      <div class="kv"><b>Status:</b> ${d.status}</div>
-      <div class="kv"><b>Failed agent:</b> ${d.failed_agent||'—'}</div>
-      <div class="kv"><b>Compensated:</b> ${(d.compensated_agents||[]).join(', ')||'—'}</div>
-      <div class="kv"><b>Policy blocks:</b> ${(d.policy_blocks||[]).length}</div>
-      <div class="kv"><b>Events:</b> ${d.event_count}</div>
-    </div>
-    <table><tr><th>seq</th><th>event</th><th>agent</th></tr>${rows}</table>
-    <button onclick="downloadAudit('${id}')">Download signed audit package</button>`;
+function evClass(t){return /Failed|Tripped|Halted|Blocked/.test(t)?'ev-bad':/Compensated|Completed|Fired|Approved/.test(t)?'ev-ok':/Intent|Requested/.test(t)?'ev-warn':''}
+async function select(id){
+  selected=id; const el=document.getElementById('detail'); el.innerHTML='<span class="muted">Loading...</span>';
+  const r=await j('/api/run/'+encodeURIComponent(id));
+  let badge=''; try{const inc=await j('/api/incident/'+encodeURIComponent(id));
+    badge=inc.record_integrity==='VERIFIED'?'<span class="badge verified">RECORD VERIFIED</span>':'<span class="badge tampered">INTEGRITY CHECK FAILED</span>';}catch(e){}
+  const rows=r.events.map(e=>`<tr><td>${esc(e.seq??'')}</td><td class="${evClass(e.event)}">${esc(e.event)}</td><td>${esc(e.agent||'')}</td><td class="muted">${esc(e.detail||'')}</td></tr>`).join('');
+  const act=['compensation_failed','rolling_back','halted','failed'].includes(r.status)?`<button onclick="retry('${esc(id)}')">Retry rollback</button>`:'';
+  el.innerHTML=`<div class="row">${pill(r.status)}<span class="id">${esc(id)}</span>${badge}</div>
+    <div class="kv" style="margin-top:8px"><b>Undone:</b> ${esc(r.undone.join(', ')||'none')} &nbsp; <b>Undo failed:</b> ${esc(r.undo_failed.join(', ')||'none')}</div>
+    ${r.guardrails?`<div class="kv"><b>Guardrails:</b> ${esc(r.guardrails.set_id)} v${esc(r.guardrails.version)} (${esc(r.guardrails.mode)}) &middot; cost so far ${esc(r.guardrails.cost)}</div>`:''}
+    <div class="row">${act}<button class="ghost" onclick="downloadAudit('${esc(id)}')">Download signed audit package</button></div>
+    <table><tr><th>#</th><th>Event</th><th>Step</th><th>Detail</th></tr>${rows}</table>`;
+  load();
 }
+async function retry(id){await j('/resume_rollback/'+encodeURIComponent(id),{method:'POST'});await load();if(selected===id)select(id);}
+async function decide(id,step,ok){await j('/approvals/'+encodeURIComponent(id)+'/'+encodeURIComponent(step),{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({approve:ok,by:'dashboard'})});await load();}
+async function runRecover(){const r=await j('/recover',{method:'POST'});
+  alert('Recovery: '+r.recovered.length+' finished, '+r.still_failing.length+' still failing');load();}
 async function downloadAudit(id){
-  const r=await fetch('/api/audit/'+id); const pkg=await r.json();
+  const pkg=await j('/api/audit/'+encodeURIComponent(id));
   const blob=new Blob([JSON.stringify(pkg,null,2)],{type:'application/json'});
-  const a=document.createElement('a');
-  a.href=URL.createObjectURL(blob); a.download='audit_package_'+id.slice(0,8)+'.json'; a.click();
-}
-loadList(); setInterval(loadList, 4000);
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='audit_package_'+id.slice(0,8)+'.json';a.click();}
+load(); setInterval(load,4000);
 </script>
 </body></html>"""
 
@@ -1500,3 +1545,128 @@ def post_undo_one(execution_id: str, agent: str, body: UndoIn):
                                   "error": body.error, "note": "run by SDK"})
             return {"agent": agent, "ok": body.ok}
         raise HTTPException(status_code=422, detail="phase must be run, intent or done")
+
+
+# ================================================================
+# PHASE 3: ROLLBACK DASHBOARD DATA (served to /console)
+# ================================================================
+def _detail_of(et: str, pl: dict) -> str:
+    """One readable line of detail for the run timeline."""
+    pl = pl or {}
+    if et == "GuardrailTripped":
+        return f"{pl.get('guardrail')} {pl.get('name')}: {pl.get('reason')} ({pl.get('action')})"
+    if et in ("CompensationFailed", "WorkflowCompensationFailed"):
+        return str(pl.get("error") or pl.get("failed_agents") or "")
+    if et == "CompensationFired":
+        a = pl.get("attempts")
+        return f"{pl.get('undo_action') or ''}" + (f", {a} attempt(s)" if a else "")
+    if et == "AgentFailed":
+        return str(pl.get("error") or "")
+    if et in ("ApprovalRequested",):
+        return str(pl.get("reason") or "")
+    if et == "ApprovalDecided":
+        return f"{pl.get('decision')} by {pl.get('by')}"
+    if et == "WorkflowHalted":
+        return f"{pl.get('guardrail')}: {pl.get('reason')}"
+    if et in ("PolicyBlocked",):
+        return f"{pl.get('fired_rule')}: {pl.get('reason')}"
+    return ""
+
+
+def _secs(a: str, b: str) -> Optional[float]:
+    try:
+        return round((datetime.fromisoformat(b) - datetime.fromisoformat(a)).total_seconds(), 2)
+    except Exception:
+        return None
+
+
+@app.get("/api/dashboard")
+def api_dashboard(limit_rows: int = 3000, runs: int = 40):
+    """Everything the dashboard shows, from the most recent ledger rows."""
+    resp = (_supabase.table(_TABLE).select("execution_id, agent_id, event_type, payload, created_at")
+            .order("created_at", desc=True).limit(limit_rows).execute())
+    per: dict[str, list[dict]] = {}
+    order: list[str] = []
+    trips: list[dict] = []
+    for row in (resp.data or []):
+        eid = row["execution_id"]
+        if eid not in per:
+            per[eid] = []
+            order.append(eid)
+        per[eid].append(row)
+        if row["event_type"] == "GuardrailTripped" and len(trips) < 15:
+            pl = row.get("payload") or {}
+            trips.append({"execution_id": eid, "agent": row.get("agent_id"), "at": row["created_at"],
+                          "guardrail": pl.get("guardrail"), "action": pl.get("action"),
+                          "reason": pl.get("reason")})
+
+    counts: dict[str, int] = {}
+    run_list, attention, durations = [], [], []
+    pending = {(p.execution_id, p.step) for p in guardrails.pending_approvals()}
+    waiting = {e for e, _ in pending}
+    for eid in order:
+        rows = list(reversed(per[eid]))                 # oldest first
+        types_ = [r["event_type"] for r in rows]
+        status = _status_of(types_)
+        if status == "running" and eid in waiting:
+            status = "awaiting_approval"
+        counts[status] = counts.get(status, 0) + 1
+        last = rows[-1]["created_at"]
+        if len(run_list) < runs:
+            run_list.append({"execution_id": eid, "status": status, "events": len(rows), "at": last})
+        if status in ("compensation_failed", "rolling_back"):
+            fail = next((r for r in reversed(rows) if r["event_type"] == "CompensationFailed"), None)
+            reason = "rollback in progress or interrupted"
+            if fail:
+                err = ((fail.get("payload") or {}).get("error") or "")[:160]
+                reason = f"undo of '{fail.get('agent_id')}' failed" + (f": {err}" if err else "")
+            attention.append({"execution_id": eid, "status": status, "reason": reason, "at": last})
+        if status == "compensated":
+            start = next((r["created_at"] for r in rows
+                          if r["event_type"] in ("AgentFailed", "WorkflowHalted")), None)
+            end = next((r["created_at"] for r in reversed(rows)
+                        if r["event_type"] == "WorkflowCompensated"), None)
+            if start and end:
+                s_ = _secs(start, end)
+                if s_ is not None:
+                    durations.append(s_)
+
+    done = counts.get("compensated", 0)
+    bad = counts.get("compensation_failed", 0) + counts.get("rolling_back", 0)
+    durations.sort()
+    approvals = [{"execution_id": p.execution_id, "step": p.step, "reason": p.reason,
+                  "approvers": p.approvers, "expires_at": p.expires_at}
+                 for p in guardrails.pending_approvals()]
+    return {
+        "total": len(order), "counts": counts,
+        "rollback": {"compensated": done, "not_finished": bad,
+                     "success_rate": round(100.0 * done / (done + bad), 1) if (done + bad) else None,
+                     "median_seconds": durations[len(durations) // 2] if durations else None},
+        "attention": attention[:20], "approvals": approvals, "runs": run_list, "trips": trips,
+        "alerts": list(reversed(_ALERTS[-20:])),
+    }
+
+
+@app.get("/api/run/{execution_id}")
+def api_run(execution_id: str):
+    """One run for the dashboard: status, timeline with readable detail."""
+    events = get_events(execution_id)
+    if not events:
+        raise HTTPException(status_code=404, detail=f"No execution '{execution_id}'")
+    types_ = [e.event_type for e in events]
+    run = _get_run(execution_id)
+    status = _status_of(types_)
+    if status == "running" and run and run.pending:
+        status = "awaiting_approval"
+    gr = None
+    if run:
+        gs = guardrails.get_set(run.set_id, run.version)
+        gr = {"set_id": run.set_id, "version": run.version, "mode": gs.mode.value, "cost": run.cost}
+    fired = [e.agent_id for e in events if e.event_type == "CompensationFired"]
+    failed = sorted({e.agent_id for e in events if e.event_type == "CompensationFailed"} - set(fired))
+    return {"execution_id": execution_id, "status": status, "guardrails": gr,
+            "undone": fired, "undo_failed": failed,
+            "events": [{"seq": getattr(e, "seq", None) or i + 1, "event": e.event_type,
+                        "agent": e.agent_id, "at": e.created_at,
+                        "detail": _detail_of(e.event_type, e.payload)}
+                       for i, e in enumerate(events)]}
