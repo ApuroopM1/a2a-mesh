@@ -1,0 +1,13 @@
+# Never uploaded to Google Cloud Build (secrets and local clutter)
+.env
+env.yaml
+.git/
+.gitignore
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.egg-info/
+audit_package_*.json
+Scripts/check_anchor.py
+Tests/

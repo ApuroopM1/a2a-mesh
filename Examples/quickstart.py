@@ -15,11 +15,12 @@
 #   B. the last step fails               -> the first two are undone, newest first
 #   C. a step would break the budget     -> blocked by guardrail G-02, rolled back
 
+import os
 import sys
 
 from a2a_mesh import Mesh, StepBlocked, step
 
-COORDINATOR = "http://127.0.0.1:8100"
+COORDINATOR = os.getenv("A2A_URL", "http://127.0.0.1:8100")   # or your Cloud Run URL
 
 # A pretend outside world, so you can see what gets done and undone.
 WORLD = {"seats": [], "rooms": [], "payments": []}
