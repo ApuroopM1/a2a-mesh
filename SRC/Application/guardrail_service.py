@@ -226,9 +226,22 @@ def get_run(execution_id: str) -> Optional[RunState]:
 
 
 def reset() -> None:
-    """Clear all sets and runs (tests only)."""
+    """Clear all sets and runs (tests, or to simulate a restart)."""
     _SETS.clear()
     _RUNS.clear()
+
+
+def restore_set(gset: GuardrailSet) -> GuardrailSet:
+    """Put a set back after a restart (from the copy stored in the ledger).
+    Unlike publish_set, an existing identical version is not an error."""
+    _SETS.setdefault(gset.set_id, {}).setdefault(gset.version, gset)
+    return _SETS[gset.set_id][gset.version]
+
+
+def register_run(run: RunState) -> RunState:
+    """Install a run rebuilt from the ledger after a restart."""
+    _RUNS[run.execution_id] = run
+    return run
 
 
 # ------------------------------------------------------------------

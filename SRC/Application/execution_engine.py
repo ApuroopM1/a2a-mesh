@@ -8,7 +8,14 @@
 # It reuses the ledger for everything: it reads completed steps FROM the
 # ledger and writes compensation events BACK to the ledger.
 
+import logging
+import os
+import socket
+import threading
+import time
 import uuid
+from contextlib import contextmanager
+from datetime import datetime
 from enum import Enum
 from typing import Any, Optional
 
@@ -29,6 +36,98 @@ import SRC.Application.policy_service as policy_engine
 # Workflow guardrails (G-01 to G-07): checked in /step after the policy check.
 import SRC.Application.guardrail_service as guardrails
 
+# Phase 1 durability: leases so only one worker drives a run.
+import SRC.Application.lease_service as lease_service
+
+
+# ------------------------------------------------------------------
+# PHASE 1 DURABILITY SETTINGS (all overridable by environment variables)
+# ------------------------------------------------------------------
+log = logging.getLogger("a2a.engine")
+
+UNDO_RETRIES = int(os.getenv("A2A_UNDO_RETRIES", "3"))          # tries per undo call
+UNDO_BACKOFF_S = float(os.getenv("A2A_UNDO_BACKOFF_S", "0.5"))  # 0.5s, 1s, 2s ...
+UNDO_TIMEOUT_S = float(os.getenv("A2A_UNDO_TIMEOUT_S", "5"))
+ALERT_WEBHOOK_URL = os.getenv("A2A_ALERT_WEBHOOK_URL")          # optional (Slack etc.)
+LEASE_TTL_S = float(os.getenv("A2A_LEASE_TTL_S", "60"))
+WORKER_ID = os.getenv("A2A_WORKER_ID") or f"{socket.gethostname()}-{os.getpid()}"
+
+_lease_store = lease_service.make_store(os.getenv("A2A_LEASE_STORE", "memory"), ledger.supabase)
+_lease_depth = threading.local()
+_ALERTS: list[dict[str, Any]] = []
+
+
+def _http_post(url: str, json: Optional[dict] = None, headers: Optional[dict] = None):
+    """Every outbound do/undo call goes through here (one place to test)."""
+    return httpx.post(url, json=json or {}, headers=headers or {}, timeout=UNDO_TIMEOUT_S)
+
+
+def _owner() -> str:
+    return f"{WORKER_ID}:{threading.get_ident()}"
+
+
+@contextmanager
+def _lease(execution_id: str):
+    """Hold the execution's lease while driving it. Re-entrant in one thread,
+    so compensate() inside resume_rollback() does not deadlock."""
+    depths = getattr(_lease_depth, "d", None)
+    if depths is None:
+        depths = _lease_depth.d = {}
+    depth = depths.get(execution_id, 0)
+    if depth == 0 and not _lease_store.acquire(execution_id, _owner(), LEASE_TTL_S):
+        raise HTTPException(status_code=409,
+                            detail=f"execution '{execution_id}' is being driven by another worker")
+    depths[execution_id] = depth + 1
+    try:
+        yield
+    finally:
+        depths[execution_id] -= 1
+        if depths[execution_id] == 0:
+            del depths[execution_id]
+            _lease_store.release(execution_id, _owner())
+
+
+def _alert(kind: str, execution_id: str, detail: dict[str, Any]) -> None:
+    """Raise an operator alert: log it, keep it for GET /alerts, and post it
+    to A2A_ALERT_WEBHOOK_URL if one is set. Never raises."""
+    msg = {"kind": kind, "execution_id": execution_id, "at": time.time(), **detail}
+    _ALERTS.append(msg)
+    del _ALERTS[:-200]
+    log.error("A2A ALERT %s execution=%s %s", kind, execution_id, detail)
+    print(f"[A2A ALERT] {kind} execution={execution_id} {detail}")
+    if ALERT_WEBHOOK_URL:
+        try:
+            httpx.post(ALERT_WEBHOOK_URL, json=msg, timeout=3)
+        except Exception:
+            pass
+
+
+def _idem_key(execution_id: str, agent: str, kind: str = "undo") -> str:
+    """Same execution + agent + kind always gives the same key, so a repeated
+    call after a crash is recognised by the service and applied only once."""
+    return f"{execution_id}:{agent}:{kind}"
+
+
+def _call_with_retries(url: str, key: str) -> tuple[bool, Optional[dict], int, Optional[str]]:
+    """POST with an Idempotency-Key, retrying with exponential backoff.
+    Returns (ok, body, attempts, last_error)."""
+    last_err = None
+    for attempt in range(1, UNDO_RETRIES + 1):
+        try:
+            resp = _http_post(url, json={"idempotency_key": key},
+                              headers={"Idempotency-Key": key})
+            resp.raise_for_status()
+            try:
+                body = resp.json()
+            except Exception:
+                body = {}
+            return True, body, attempt, None
+        except Exception as e:
+            last_err = str(e)
+            if attempt < UNDO_RETRIES and UNDO_BACKOFF_S > 0:
+                time.sleep(UNDO_BACKOFF_S * (2 ** (attempt - 1)))
+    return False, None, UNDO_RETRIES, last_err
+
 
 # ------------------------------------------------------------------
 # New event types (the ledger keeps its original five).
@@ -48,6 +147,10 @@ class CompEventType(str, Enum):
     ApprovalRequested       = "ApprovalRequested"
     ApprovalDecided         = "ApprovalDecided"
     WorkflowHalted          = "WorkflowHalted"
+    # Phase 1 durability
+    CompensationIntent         = "CompensationIntent"          # written BEFORE an undo call
+    CompensationFailed         = "CompensationFailed"          # one undo failed after retries
+    WorkflowCompensationFailed = "WorkflowCompensationFailed"  # rollback could not finish
 
 
 # ------------------------------------------------------------------
@@ -93,58 +196,103 @@ def compensate(execution_id: str) -> dict[str, Any]:
     if not events:
         raise HTTPException(status_code=404, detail=f"No execution '{execution_id}'")
 
-    workflow_id = events[0].workflow_id
-    comp_map = _load_comp_map(execution_id)
+    with _lease(execution_id):
+        events = get_events(execution_id)          # re-read under the lease
+        workflow_id = events[0].workflow_id
+        if any(e.event_type == CompEventType.WorkflowCompensated.value for e in events):
+            return {"execution_id": execution_id, "status": "compensated",
+                    "compensations_fired": [], "count": 0,
+                    "note": "already compensated, nothing to do"}
+        comp_map = _load_comp_map(execution_id)
 
-    # Completed steps, in the order they completed.
-    completed_agents = [
-        e.agent_id for e in events
-        if e.event_type == EventType.AgentCompleted and e.agent_id
-    ]
+        # Completed steps, in the order they completed.
+        completed_agents = [
+            e.agent_id for e in events
+            if e.event_type == EventType.AgentCompleted and e.agent_id
+        ]
+        # Undos already confirmed (e.g. by an earlier, interrupted rollback).
+        already = {e.agent_id for e in events
+                   if e.event_type == CompEventType.CompensationFired.value and e.agent_id}
 
-    # Fire compensations in REVERSE order — last done, first undone.
-    # B1: actually CALL each agent's undo endpoint over HTTP, so compensation
-    # visibly reverses real state instead of only logging.
-    fired = []
-    for agent in reversed(completed_agents):
-        target = comp_map.get(agent, {})
-        undo_url = target.get("undo_url") if isinstance(target, dict) else None
-        undo_action = target.get("undo_action", f"undo_{agent}") if isinstance(target, dict) else str(target)
+        # Fire compensations in REVERSE order: last done, first undone.
+        fired, failed = [], []
+        for agent in reversed(completed_agents):
+            if agent in already:
+                continue
+            r = _undo_one(execution_id, workflow_id, agent, comp_map)
+            (fired if r["ok"] else failed).append(r)
 
-        result_state = None
-        call_ok = None
-        if undo_url:
-            try:
-                resp = httpx.post(undo_url, json={}, timeout=5.0)
-                resp.raise_for_status()
-                body = resp.json()
-                result_state = body.get("state")
-                undo_action = body.get("action", undo_action)
-                call_ok = True
-            except Exception as e:
-                call_ok = False
-                result_state = {"error": str(e)}
+        return _close_rollback(execution_id, workflow_id, fired, failed, len(already))
 
-        append_event(
-            execution_id=execution_id,
-            workflow_id=workflow_id,
-            event_type=CompEventType.CompensationFired.value,
-            agent_id=agent,
-            payload={"undo_action": undo_action, "undo_url": undo_url,
-                     "called": call_ok, "resulting_state": result_state},
-        )
-        fired.append({"agent": agent, "undo_action": undo_action,
-                      "called": call_ok, "resulting_state": result_state})
 
-    # Close the execution as compensated.
-    append_event(
-        execution_id=execution_id,
-        workflow_id=workflow_id,
-        event_type=CompEventType.WorkflowCompensated.value,
-        agent_id=None,
-        payload={"compensated_steps": len(fired)},
-    )
+def _undo_one(execution_id: str, workflow_id: str, agent: str,
+              comp_map: dict[str, Any], note: Optional[str] = None) -> dict[str, Any]:
+    """Undo one completed step, safely.
 
+    1. Write CompensationIntent first (write-ahead), so a crash mid-call is
+       visible to recovery.
+    2. Call the undo endpoint with an Idempotency-Key, retrying with backoff.
+    3. Success -> CompensationFired. Failure after all retries -> CompensationFailed.
+    """
+    target = comp_map.get(agent, {})
+    undo_url = target.get("undo_url") if isinstance(target, dict) else None
+    if isinstance(target, dict):
+        undo_action = target.get("undo_action") or f"undo_{agent}"
+    else:
+        undo_action = str(target) if target else f"undo_{agent}"
+    key = _idem_key(execution_id, agent)
+
+    append_event(execution_id=execution_id, workflow_id=workflow_id,
+                 event_type=CompEventType.CompensationIntent.value, agent_id=agent,
+                 payload={"idempotency_key": key, "undo_url": undo_url,
+                          "undo_action": undo_action})
+
+    ok, body, attempts, err = True, None, 0, None
+    if undo_url:
+        ok, body, attempts, err = _call_with_retries(undo_url, key)
+
+    if not ok:
+        append_event(execution_id=execution_id, workflow_id=workflow_id,
+                     event_type=CompEventType.CompensationFailed.value, agent_id=agent,
+                     payload={"undo_action": undo_action, "undo_url": undo_url,
+                              "idempotency_key": key, "attempts": attempts, "error": err})
+        return {"agent": agent, "undo_action": undo_action, "called": False,
+                "ok": False, "attempts": attempts, "error": err}
+
+    result_state = (body or {}).get("state")
+    undo_action = (body or {}).get("action", undo_action)
+    payload = {"undo_action": undo_action, "undo_url": undo_url,
+               "called": True if undo_url else None, "resulting_state": result_state,
+               "idempotency_key": key, "attempts": attempts}
+    if note:
+        payload["note"] = note
+    append_event(execution_id=execution_id, workflow_id=workflow_id,
+                 event_type=CompEventType.CompensationFired.value, agent_id=agent,
+                 payload=payload)
+    return {"agent": agent, "undo_action": undo_action, "called": payload["called"],
+            "ok": True, "attempts": attempts, "resulting_state": result_state}
+
+
+def _close_rollback(execution_id: str, workflow_id: str, fired: list[dict],
+                    failed: list[dict], already_done: int = 0) -> dict[str, Any]:
+    """Close a rollback honestly: WorkflowCompensated only if every undo
+    succeeded; otherwise WorkflowCompensationFailed plus an operator alert.
+    A failed rollback can be retried later with POST /resume_rollback."""
+    if failed:
+        agents = [f["agent"] for f in failed]
+        append_event(execution_id=execution_id, workflow_id=workflow_id,
+                     event_type=CompEventType.WorkflowCompensationFailed.value, agent_id=None,
+                     payload={"failed_agents": agents, "compensated_steps": len(fired) + already_done,
+                              "retry_with": f"/resume_rollback/{execution_id}"})
+        _alert("compensation_failed", execution_id,
+               {"failed_agents": agents, "errors": {f["agent"]: f.get("error") for f in failed}})
+        return {"execution_id": execution_id, "status": "compensation_failed",
+                "compensations_fired": fired, "compensations_failed": failed,
+                "count": len(fired)}
+
+    append_event(execution_id=execution_id, workflow_id=workflow_id,
+                 event_type=CompEventType.WorkflowCompensated.value, agent_id=None,
+                 payload={"compensated_steps": len(fired) + already_done})
     return {
         "execution_id": execution_id,
         "status": "compensated",
@@ -220,7 +368,7 @@ def _trip_payload(t: "guardrails.Trip") -> dict[str, Any]:
 def _halt(execution_id: str, workflow_id: str, agent_id: Optional[str],
           trip: "guardrails.Trip") -> dict[str, Any]:
     """A guardrail tripped mid-run: halt, then roll back every completed step."""
-    run = guardrails.get_run(execution_id)
+    run = _get_run(execution_id)
     if run:
         guardrails.mark_halted(run)
     append_event(execution_id=execution_id, workflow_id=workflow_id,
@@ -232,14 +380,16 @@ def _halt(execution_id: str, workflow_id: str, agent_id: Optional[str],
 def _apply_guardrails(body: StepIn) -> Optional[JSONResponse]:
     """Run G-01..G-07 for this step. Returns a response if the step must not
     start now (blocked / halted / paused); returns None if it may start."""
-    run = guardrails.get_run(body.execution_id)
+    run = _get_run(body.execution_id)
     if run is None and body.guardrail_set_id:
         run = guardrails.attach(body.execution_id, body.guardrail_set_id)
         gs = guardrails.get_set(run.set_id, run.version)
         append_event(execution_id=body.execution_id, workflow_id=body.workflow_id,
                      event_type=CompEventType.GuardrailsAttached.value, agent_id=None,
                      payload={"set_id": run.set_id, "version": run.version,
-                              "mode": gs.mode.value})
+                              "mode": gs.mode.value, "started_at": run.started_at,
+                              # full copy of the set, so a restart can rebuild it
+                              "set": gs.model_dump(mode="json")})
     if run is None:
         return None  # no guardrails on this run
 
@@ -256,7 +406,8 @@ def _apply_guardrails(body: StepIn) -> Optional[JSONResponse]:
                      event_type=CompEventType.GuardrailChecked.value, agent_id=body.agent_id,
                      payload={"set_id": run.set_id, "version": run.version,
                               "warnings": [_trip_payload(t) for t in v.warnings],
-                              "cost_so_far": run.cost})
+                              "cost_so_far": run.cost,
+                              "spec": spec.model_dump(mode="json")})
         guardrails.start_step(run, spec)
         return None
 
@@ -270,7 +421,9 @@ def _apply_guardrails(body: StepIn) -> Optional[JSONResponse]:
         append_event(execution_id=body.execution_id, workflow_id=body.workflow_id,
                      event_type=CompEventType.ApprovalRequested.value, agent_id=body.agent_id,
                      payload={"step": spec.step, "approvers": p.approvers,
-                              "expires_at": p.expires_at, "reason": t.reason})
+                              "expires_at": p.expires_at, "reason": t.reason,
+                              "requested_at": p.requested_at,
+                              "spec": spec.model_dump(mode="json")})
         return JSONResponse(status_code=202, content={
             "allowed": False, "status": "awaiting_approval", "agent_id": body.agent_id,
             "guardrail": t.guardrail, "reason": t.reason, "expires_at": p.expires_at})
@@ -360,7 +513,7 @@ def post_guardrails_shadow_eval(set_id: str, proposed: guardrails.GuardrailSet):
 @app.get("/guardrails/runs/{execution_id}")
 def get_guardrail_run(execution_id: str):
     """Live counters for one run (cost, systems, customers, steps, approvals)."""
-    run = guardrails.get_run(execution_id)
+    run = _get_run(execution_id)
     if run is None:
         raise HTTPException(status_code=404, detail=f"No guardrails on '{execution_id}'")
     return {"execution_id": execution_id, "set_id": run.set_id, "version": run.version,
@@ -394,7 +547,7 @@ def _sweep_expired() -> list[dict[str, Any]]:
     """Expired approvals count as deny: roll those runs back."""
     swept = []
     for p in guardrails.expired_approvals():
-        run = guardrails.get_run(p.execution_id)
+        run = _get_run(p.execution_id)
         if run and p.step in run.pending:
             run.pending.pop(p.step, None)
             swept.append({"execution_id": p.execution_id, "step": p.step,
@@ -422,7 +575,7 @@ class DecisionIn(BaseModel):
 def post_approval(execution_id: str, step: str, body: DecisionIn):
     """Approve: the step starts (after the other guardrails pass).
     Deny or expired: the run halts and rolls back."""
-    run = guardrails.get_run(execution_id)
+    run = _get_run(execution_id)
     if run is None:
         raise HTTPException(status_code=404, detail=f"No guardrails on '{execution_id}'")
     outcome, spec = guardrails.decide(run, step, body.approve)
@@ -448,7 +601,8 @@ def post_approval(execution_id: str, step: str, body: DecisionIn):
             "status": "blocked", "guardrail": t.guardrail, "reason": t.reason})
     append_event(execution_id=execution_id, workflow_id=wid,
                  event_type=CompEventType.GuardrailChecked.value, agent_id=step,
-                 payload={"set_id": run.set_id, "version": run.version, "approved_by": body.by})
+                 payload={"set_id": run.set_id, "version": run.version, "approved_by": body.by,
+                          "spec": spec.model_dump(mode="json")})
     guardrails.start_step(run, spec)
     append_event(execution_id=execution_id, workflow_id=wid,
                  event_type=EventType.AgentStarted, agent_id=step, payload={})
@@ -560,32 +714,33 @@ def resume(execution_id: str) -> dict:
         return {"execution_id": execution_id, "resumed": False,
                 "reason": "no remaining steps — plan already fully executed"}
 
-    events = get_events(execution_id)
-    workflow_id = events[0].workflow_id
+    with _lease(execution_id):
+        events = get_events(execution_id)
+        workflow_id = events[0].workflow_id
 
-    driven = []
-    for step in cp["remaining_steps"]:
-        agent = step.get("agent_id")
-        do_url = step.get("do_url")
-        # perform the real work (mocks accept empty body via defaults),
-        # then record start + completion exactly as the original run does
-        if do_url:
-            try:
-                httpx.post(do_url, json={}, timeout=5.0)
-            except Exception as e:
-                return {"execution_id": execution_id, "resumed": False,
-                        "reason": f"do-call failed for {agent}: {e}", "driven": driven}
+        driven = []
+        for step in cp["remaining_steps"]:
+            agent = step.get("agent_id")
+            do_url = step.get("do_url")
+            # perform the real work with an idempotency key (a re-run after a
+            # crash is applied once), then record start + completion
+            if do_url:
+                ok, _body, _attempts, err = _call_with_retries(
+                    do_url, _idem_key(execution_id, agent, "do"))
+                if not ok:
+                    return {"execution_id": execution_id, "resumed": False,
+                            "reason": f"do-call failed for {agent}: {err}", "driven": driven}
+            append_event(execution_id=execution_id, workflow_id=workflow_id,
+                         event_type=EventType.AgentStarted, agent_id=agent)
+            append_event(execution_id=execution_id, workflow_id=workflow_id,
+                         event_type=EventType.AgentCompleted, agent_id=agent)
+            driven.append(agent)
+
         append_event(execution_id=execution_id, workflow_id=workflow_id,
-                     event_type=EventType.AgentStarted, agent_id=agent)
-        append_event(execution_id=execution_id, workflow_id=workflow_id,
-                     event_type=EventType.AgentCompleted, agent_id=agent)
-        driven.append(agent)
+                     event_type=EventType.WorkflowCompleted, agent_id=None)
 
-    append_event(execution_id=execution_id, workflow_id=workflow_id,
-                 event_type=EventType.WorkflowCompleted, agent_id=None)
-
-    return {"execution_id": execution_id, "resumed": True,
-            "drove_to_completion": driven, "count": len(driven)}
+        return {"execution_id": execution_id, "resumed": True,
+                "drove_to_completion": driven, "count": len(driven)}
 
 
 @app.get("/checkpoint/{execution_id}")
@@ -618,7 +773,10 @@ def rollback_checkpoint(execution_id: str) -> dict:
         raise HTTPException(status_code=404, detail=f"No execution '{execution_id}'")
 
     types = [e.event_type for e in events]
-    failed = "AgentFailed" in types
+    # a rollback is under way if an agent failed, a guardrail halted the run,
+    # or an undo was started or failed (WorkflowCompensationFailed is retryable)
+    failed = any(t in types for t in ("AgentFailed", "WorkflowHalted",
+                                      "CompensationIntent", "CompensationFailed"))
     already_terminal = "WorkflowCompensated" in types
 
     # agents that succeeded (need compensating), in completion order
@@ -644,66 +802,43 @@ def rollback_checkpoint(execution_id: str) -> dict:
 def resume_rollback(execution_id: str) -> dict:
     """Finish an interrupted rollback: fire the remaining compensations in
     reverse order, then close as WorkflowCompensated."""
-    cp = rollback_checkpoint(execution_id)
+    with _lease(execution_id):
+        cp = rollback_checkpoint(execution_id)        # re-read under the lease
 
-    if cp["already_terminal"]:
-        return {"execution_id": execution_id, "resumed": False,
-                "reason": "already WorkflowCompensated — nothing to resume"}
-    if not cp["is_rolling_back"]:
-        return {"execution_id": execution_id, "resumed": False,
-                "reason": "execution is not in a failed/rolling-back state"}
-    if not cp["remaining_to_compensate"]:
-        # everything was compensated but the terminal event never got written
+        if cp["already_terminal"]:
+            return {"execution_id": execution_id, "resumed": False,
+                    "reason": "already WorkflowCompensated — nothing to resume"}
+        if not cp["is_rolling_back"]:
+            return {"execution_id": execution_id, "resumed": False,
+                    "reason": "execution is not in a failed/rolling-back state"}
+
         events = get_events(execution_id)
-        wf = events[0].workflow_id
-        append_event(execution_id=execution_id, workflow_id=wf,
-                     event_type=CompEventType.WorkflowCompensated.value,
-                     agent_id=None,
-                     payload={"compensated_steps": len(cp["compensated"]),
-                              "note": "closed by resume_rollback (all undos already fired)"})
-        return {"execution_id": execution_id, "resumed": True,
-                "compensated_now": [], "note": "only the terminal event was missing"}
+        workflow_id = events[0].workflow_id
+        if not cp["remaining_to_compensate"]:
+            # everything was compensated but the terminal event never got written
+            append_event(execution_id=execution_id, workflow_id=workflow_id,
+                         event_type=CompEventType.WorkflowCompensated.value,
+                         agent_id=None,
+                         payload={"compensated_steps": len(cp["compensated"]),
+                                  "note": "closed by resume_rollback (all undos already fired)"})
+            return {"execution_id": execution_id, "resumed": True, "status": "compensated",
+                    "compensated_now": [], "note": "only the terminal event was missing"}
 
-    events = get_events(execution_id)
-    workflow_id = events[0].workflow_id
-    comp_map = _load_comp_map(execution_id)
+        comp_map = _load_comp_map(execution_id)
+        fired, failed = [], []
+        for agent in cp["remaining_to_compensate"]:
+            # same idempotency key as the first attempt: if that call already
+            # reached the service before the crash, the service ignores this one
+            r = _undo_one(execution_id, workflow_id, agent, comp_map,
+                          note="fired by resume_rollback")
+            (fired if r["ok"] else failed).append(r)
 
-    compensated_now = []
-    for agent in cp["remaining_to_compensate"]:
-        target = comp_map.get(agent)
-        undo_url = target.get("undo_url") if isinstance(target, dict) else None
-        undo_action = (target.get("undo_action", f"undo_{agent}")
-                       if isinstance(target, dict) else str(target))
-        result_state = None
-        call_ok = None
-        if undo_url:
-            try:
-                resp = httpx.post(undo_url, json={}, timeout=5.0)
-                resp.raise_for_status()
-                body = resp.json()
-                result_state = body.get("state")
-                call_ok = True
-                undo_action = body.get("action", undo_action)
-            except Exception as e:
-                return {"execution_id": execution_id, "resumed": False,
-                        "reason": f"undo failed for {agent}: {e}",
-                        "compensated_now": compensated_now}
-        append_event(execution_id=execution_id, workflow_id=workflow_id,
-                     event_type=CompEventType.CompensationFired.value,
-                     agent_id=agent,
-                     payload={"undo_action": undo_action, "undo_url": undo_url,
-                              "called": call_ok, "resulting_state": result_state,
-                              "note": "fired by resume_rollback"})
-        compensated_now.append(agent)
-
-    append_event(execution_id=execution_id, workflow_id=workflow_id,
-                 event_type=CompEventType.WorkflowCompensated.value,
-                 agent_id=None,
-                 payload={"compensated_steps": len(cp["compensated"]) + len(compensated_now)})
-
-    return {"execution_id": execution_id, "resumed": True,
-            "compensated_now": compensated_now,
-            "count": len(compensated_now)}
+        closed = _close_rollback(execution_id, workflow_id, fired, failed,
+                                 len(cp["compensated"]))
+        return {"execution_id": execution_id, "resumed": True, "status": closed["status"],
+                "compensated_now": [f["agent"] for f in fired],
+                "still_failing": [f["agent"] for f in failed],
+                "count": len(fired)}
 
 
 @app.get("/rollback_checkpoint/{execution_id}")
@@ -736,13 +871,13 @@ def post_event_with_autocompensate(body: EventIn):
     if body.event_type == EventType.AgentFailed:
         comp = compensate(body.execution_id)
         result["auto_compensation"] = comp
-        run = guardrails.get_run(body.execution_id)
+        run = _get_run(body.execution_id)
         if run:
             guardrails.mark_halted(run)
     elif body.event_type == EventType.AgentCompleted and body.agent_id:
         # fold the finished step into the guardrail counters; actual values
         # (payload.actual_cost) can trip G-02 / G-03 mid-run -> halt + rollback
-        run = guardrails.get_run(body.execution_id)
+        run = _get_run(body.execution_id)
         if run and not run.halted:
             gset = guardrails.get_set(run.set_id, run.version)
             actual = (body.payload or {}).get("actual_cost")
@@ -783,12 +918,18 @@ def api_executions(limit: int = 50):
                          "created_at": row["created_at"], "status": "running"}
             order.append(eid)
         et = row["event_type"]
-        if et == "WorkflowCompensated":
-            seen[eid]["status"] = "compensated"
-        elif et == "WorkflowCompleted":
-            seen[eid]["status"] = "completed"
-        elif et == "AgentFailed" and seen[eid]["status"] == "running":
-            seen[eid]["status"] = "failed"
+        # rows are newest first: the first terminal state seen is the current one
+        if seen[eid].get("_final"):
+            continue
+        if et in ("WorkflowCompensated", "WorkflowCompleted", "WorkflowCompensationFailed"):
+            seen[eid]["status"] = {"WorkflowCompensated": "compensated",
+                                   "WorkflowCompleted": "completed",
+                                   "WorkflowCompensationFailed": "compensation_failed"}[et]
+            seen[eid]["_final"] = True
+        elif et in ("AgentFailed", "WorkflowHalted") and seen[eid]["status"] == "running":
+            seen[eid]["status"] = "failed" if et == "AgentFailed" else "halted"
+    for v in seen.values():
+        v.pop("_final", None)
     return {"executions": [seen[e] for e in order[:limit]]}
 
 
@@ -1087,5 +1228,177 @@ def coordinator_health():
         "service": "a2a-mesh-compensation-coordinator",
         "sits_on": "execution-ledger",
         "guardrails": "G-01 to G-07",
-        "version": "1.1.0",
+        "version": "1.2.0",
+        "durability": "retries, idempotency, leases, recovery",
+    }
+
+# ================================================================
+# PHASE 1 DURABILITY: survive a coordinator restart
+#   1. Guardrail counters and pending approvals are rebuilt from the ledger.
+#   2. recover_all() finds runs stuck mid-rollback and finishes them.
+#   3. GET /alerts lists compensation failures for operators.
+#   4. GET /execution/{id} knows the new states.
+# ================================================================
+_ROLLBACK_MARKERS = ("AgentFailed", "WorkflowHalted", "CompensationIntent", "CompensationFailed")
+_TERMINAL = ("WorkflowCompleted", "WorkflowCompensated")
+
+
+def _rebuild_run(execution_id: str) -> Optional["guardrails.RunState"]:
+    """Fold the ledger events back into a guardrail RunState. Returns None
+    if this execution never had guardrails attached."""
+    events = get_events(execution_id)
+    run, gset = None, None
+    for e in events:
+        et, pl = e.event_type, (e.payload or {})
+        if et == CompEventType.GuardrailsAttached.value:
+            if pl.get("set"):
+                gset = guardrails.restore_set(guardrails.GuardrailSet(**pl["set"]))
+            else:
+                gset = guardrails.get_set(pl["set_id"], pl["version"])
+            run = guardrails.RunState(execution_id=execution_id, set_id=pl["set_id"],
+                                      version=pl["version"],
+                                      started_at=pl.get("started_at") or time.time())
+        elif run is None:
+            continue
+        elif et == CompEventType.GuardrailChecked.value and pl.get("spec"):
+            guardrails.start_step(run, guardrails.StepSpec(**pl["spec"]))
+        elif et == CompEventType.ApprovalRequested.value and pl.get("spec"):
+            spec = guardrails.StepSpec(**pl["spec"])
+            run.pending[spec.step] = guardrails.PendingApproval(
+                execution_id=execution_id, step=spec.step, spec=spec,
+                approvers=pl.get("approvers", []), reason=pl.get("reason", ""),
+                requested_at=pl.get("requested_at", run.started_at),
+                expires_at=pl["expires_at"])
+        elif et == CompEventType.ApprovalDecided.value and e.agent_id:
+            run.pending.pop(e.agent_id, None)
+            if pl.get("decision") == "approved":
+                run.approved.add(e.agent_id)
+        elif et == EventType.AgentCompleted and e.agent_id and gset is not None:
+            actual = pl.get("actual_cost")
+            guardrails.complete_step(run, gset, e.agent_id,
+                                     actual_cost=float(actual) if actual is not None else None)
+        elif et in ("AgentFailed", "WorkflowHalted", "WorkflowCompensated"):
+            guardrails.mark_halted(run)
+    return guardrails.register_run(run) if run else None
+
+
+def _get_run(execution_id: str) -> Optional["guardrails.RunState"]:
+    """The run's guardrail state: from memory, or rebuilt from the ledger
+    after a restart. Counters and approvals are never lost."""
+    run = guardrails.get_run(execution_id)
+    if run is not None:
+        return run
+    try:
+        return _rebuild_run(execution_id)
+    except HTTPException:
+        return None
+
+
+def _all_execution_ids(limit_rows: int = 5000) -> list[str]:
+    resp = (ledger.supabase.table(ledger.TABLE).select("execution_id, event_type, created_at")
+            .order("created_at", desc=True).limit(limit_rows).execute())
+    seen, order = set(), []
+    for row in (resp.data or []):
+        if row["execution_id"] not in seen:
+            seen.add(row["execution_id"])
+            order.append(row["execution_id"])
+    return order
+
+
+def recover_all() -> dict[str, Any]:
+    """Run after a crash or restart. For every execution in the ledger:
+      - stuck mid-rollback  -> finish the rollback (idempotent undos)
+      - waiting on approval -> rebuild its guardrail state so /approvals sees it
+    Runs another worker is driving are skipped, not touched."""
+    recovered, failed, busy, rebuilt = [], [], [], []
+    for eid in _all_execution_ids():
+        types_ = [e.event_type for e in get_events(eid)]
+        if not types_ or any(t in types_ for t in _TERMINAL):
+            continue
+        if CompEventType.GuardrailsAttached.value in types_ and guardrails.get_run(eid) is None:
+            if _rebuild_run(eid):
+                rebuilt.append(eid)
+        if not any(t in types_ for t in _ROLLBACK_MARKERS):
+            continue                       # still running forward: not ours to touch
+        try:
+            r = resume_rollback(eid)
+        except HTTPException as ex:
+            if ex.status_code == 409:
+                busy.append(eid)
+                continue
+            raise
+        if r.get("status") == "compensated":
+            recovered.append({"execution_id": eid, "compensated_now": r.get("compensated_now", [])})
+        elif r.get("status") == "compensation_failed":
+            failed.append({"execution_id": eid, "still_failing": r.get("still_failing", [])})
+    return {"recovered": recovered, "still_failing": failed, "skipped_busy": busy,
+            "guardrail_runs_rebuilt": rebuilt, "worker": WORKER_ID}
+
+
+@app.post("/recover")
+def post_recover():
+    """Finish every rollback a crash left half done. Safe to call any time."""
+    return recover_all()
+
+
+if os.getenv("A2A_RECOVER_ON_STARTUP", "0") == "1":
+    @app.on_event("startup")
+    def _recover_on_startup():
+        try:
+            out = recover_all()
+            print(f"[A2A] startup recovery: {len(out['recovered'])} recovered, "
+                  f"{len(out['still_failing'])} still failing")
+        except Exception as ex:          # never block startup
+            log.exception("startup recovery failed: %s", ex)
+
+
+@app.get("/alerts")
+def get_alerts(limit: int = 50):
+    """Recent operator alerts (compensation failures), newest first."""
+    return {"alerts": list(reversed(_ALERTS[-limit:])), "webhook": bool(ALERT_WEBHOOK_URL)}
+
+
+# ---- GET /execution/{id}: replace the ledger's version so it knows the new states
+app.router.routes = [
+    r for r in app.router.routes
+    if not (getattr(r, "path", None) == "/execution/{execution_id}"
+            and "GET" in getattr(r, "methods", set()))
+]
+
+
+def _status_of(types_: list[str]) -> str:
+    for t in reversed(types_):
+        if t == "WorkflowCompleted":
+            return "completed"
+        if t == "WorkflowCompensated":
+            return "compensated"
+        if t == "WorkflowCompensationFailed":
+            return "compensation_failed"
+    if any(t in types_ for t in ("CompensationIntent", "CompensationFired", "CompensationFailed")):
+        return "rolling_back"
+    if "WorkflowHalted" in types_:
+        return "halted"
+    if "AgentFailed" in types_:
+        return "failed"
+    return "running"
+
+
+@app.get("/execution/{execution_id}")
+def get_execution_status(execution_id: str):
+    events = get_events(execution_id)
+    if not events:
+        raise HTTPException(status_code=404, detail=f"No execution '{execution_id}'")
+    types_ = [e.event_type for e in events]
+    status = _status_of(types_)
+    run = _get_run(execution_id)
+    if status == "running" and run and run.pending:
+        status = "awaiting_approval"
+    return {
+        "execution_id": execution_id,
+        "workflow_id": events[0].workflow_id,
+        "event_count": len(events),
+        "status": status,
+        "started_at": events[0].created_at,
+        "ended_at": events[-1].created_at if status in ("completed", "compensated") else None,
+        "lease": _lease_store.holder(execution_id),
     }

@@ -80,6 +80,10 @@ def bill_undo(body: ChargeIn):
 # Mock CRM — updates and reverts a customer record
 # ------------------------------------------------------------------
 crm = FastAPI(title="Mock CRM")
+from SRC.Application.idempotency import install_idempotency
+install_idempotency(inventory)
+install_idempotency(billing)
+install_idempotency(crm)
 _crm_state = {"records": {}}
 
 
