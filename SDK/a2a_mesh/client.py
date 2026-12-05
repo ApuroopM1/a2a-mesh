@@ -3,6 +3,8 @@
 
 import contextvars
 import functools
+import inspect
+import json
 import os
 import time
 import uuid
@@ -33,8 +35,42 @@ class HttpUndo:
         return self.body(result) if callable(self.body) else dict(self.body)
 
 
+class Snapshot:
+    """Undo by putting back what was there before the step ran.
+
+    read     function called with the step's own arguments, BEFORE the step
+             runs; returns the current state (JSON-friendly: a value, a dict)
+    restore  Python function that puts that state back (runs in your process)
+    restore_url  or: a URL the coordinator POSTs {"state": ...} to (durable:
+                 survives a crash of your process)
+
+    The saved state is also written to the ledger, so you can see exactly what
+    was restored. Use a2a_mesh.strategies.snapshot(...) to build one."""
+
+    def __init__(self, read: Callable[..., Any], restore: Optional[Callable[[Any], Any]] = None,
+                 restore_url: Optional[str] = None):
+        if (restore is None) == (restore_url is None):
+            raise ValueError("snapshot needs exactly one of restore= or restore_url=")
+        self.read, self.restore, self.restore_url = read, restore, restore_url
+
+
+class _OnCommit:
+    """Marker: an on-commit step has nothing to undo until it runs."""
+
+
+ON_COMMIT = _OnCommit()
+
+
 def _is_remote(undo: Any) -> bool:
-    return isinstance(undo, (str, HttpUndo))
+    return isinstance(undo, (str, HttpUndo, _OnCommit))
+
+
+def _jsonable(value: Any, limit: int = 8000) -> Any:
+    try:
+        text = json.dumps(value, default=str)
+    except Exception:
+        return {"note": "snapshot not JSON-serialisable; kept in memory only"}
+    return value if len(text) <= limit else {"note": f"snapshot of {len(text)} bytes not stored"}
 
 
 # ------------------------------------------------------------------
@@ -161,6 +197,8 @@ class Workflow:
         self.rollback: Optional[dict] = None
         self.status: str = "new"
         self._actual_cost: Optional[float] = None
+        self._actual_meters: dict[str, float] = {}
+        self._deferred: list[tuple] = []        # on-commit steps waiting for success
         self._token = None
 
     # ---- lifecycle ----
@@ -175,6 +213,15 @@ class Workflow:
     def __exit__(self, exc_type, exc, tb) -> bool:
         _CURRENT.reset(self._token)
         if exc_type is None:
+            try:
+                self._commit()
+            except BaseException as e:
+                if isinstance(e, Exception):
+                    if self.status == "running" or self.status == "halted":
+                        self._fail_and_roll_back(str(e))
+                    if isinstance(e, MeshError):
+                        e.response.setdefault("rollback", self.rollback)
+                raise
             self._event("WorkflowCompleted")
             self.status = "completed"
             return False
@@ -211,6 +258,19 @@ class Workflow:
             if after:
                 return
             entry = {"undo_url": undo, "undo_action": f"undo_{name}"}
+        elif isinstance(undo, _OnCommit):
+            if after:
+                return
+            entry = {"mode": "on_commit", "undo_action": "none"}
+        elif isinstance(undo, Snapshot):
+            if undo.restore_url:
+                entry = {"undo_url": undo.restore_url, "undo_action": f"restore_{name}"}
+                if after:
+                    entry["undo_body"] = {"state": result}
+            else:
+                if after:
+                    return
+                entry = {"mode": "local", "undo_action": f"restore_{name}"}
         else:
             if after:
                 return
@@ -223,15 +283,23 @@ class Workflow:
     # ---- running one step ----
     def run_step(self, name: str, fn: Callable, args: tuple, kwargs: dict, *,
                  undo: Any, cost: Optional[float], records: int,
-                 customers: Optional[list], touches: Optional[list], irreversible: bool) -> Any:
+                 customers: Optional[list], touches: Optional[list], irreversible: bool,
+                 on_commit: bool = False, meters: Optional[dict] = None,
+                 data: Optional[list] = None, _committing: bool = False) -> Any:
         if self.status != "running":
             raise MeshError(f"workflow is {self.status}; cannot run '{name}'")
+        if on_commit and not _committing:
+            undo = ON_COMMIT
         self._register(name, undo)
         body = {"execution_id": self.execution_id, "workflow_id": self.workflow_id,
                 "agent_id": name, "policy_id": self.mesh.policy_id,
                 "guardrail_set_id": self.mesh.guardrails, "cost": cost,
                 "records": records, "customers": customers or [], "touches": touches or [],
-                "irreversible": irreversible, "sdk_driven": True}
+                "irreversible": irreversible, "sdk_driven": True,
+                "meters": meters or {}, "data": data or [],
+                "payload": {"on_commit": True} if on_commit else {}}
+        if _committing:
+            return self._finish_step(name, fn, args, kwargs, ON_COMMIT, None)
         r = self.mesh._post("/step", body)
         data = r.json() if r.content else {}
         if r.status_code == 202:
@@ -244,21 +312,49 @@ class Workflow:
         elif r.status_code >= 400:
             raise MeshError(f"/step failed ({r.status_code}): {data}", data)
 
+        if on_commit:
+            # checked and started now; it actually runs only if everything else succeeds
+            self._deferred.append((name, fn, args, kwargs))
+            return None
+
+        state = _call_fitting(undo.read, args, kwargs) if isinstance(undo, Snapshot) else None
+        return self._finish_step(name, fn, args, kwargs, undo, state)
+
+    def _finish_step(self, name, fn, args, kwargs, undo, state):
         self.current_step = name
         self._actual_cost = None
+        self._actual_meters = {}
         result = fn(*args, **kwargs)           # an exception here fails the run
-        self._register(name, undo, result, after=True)   # store the undo's details
         payload = {"sdk_driven": True}
+        if isinstance(undo, Snapshot):
+            self._register(name, undo, state, after=True)        # durable: state in the ledger
+            payload["snapshot"] = _jsonable(state)
+            effective = (HttpUndo(undo.restore_url, body={"state": state}) if undo.restore_url
+                         else _restorer(undo.restore, state, name))
+        else:
+            self._register(name, undo, result, after=True)       # store the undo's details
+            effective = undo
         if self._actual_cost is not None:
             payload["actual_cost"] = self._actual_cost
+        if self._actual_meters:
+            payload["actual_meters"] = dict(self._actual_meters)
         done = self._event("AgentCompleted", name, payload)
-        self.completed.append((name, undo, result))
+        self.completed.append((name, effective, result))
         self.current_step = None
         if "guardrail_halt" in done:           # actual cost broke G-02 / G-03
             self.status = "halted"
             raise WorkflowHalted(f"'{name}' halted the run after it ran: "
                                  f"{done['guardrail_halt']['reason']}", done)
         return result
+
+    def _commit(self) -> None:
+        """Run the on-commit steps (emails, messages, ...) now that every other
+        step succeeded. If one fails, the whole run is rolled back."""
+        queued, self._deferred = self._deferred, []
+        for name, fn, args, kwargs in queued:
+            self.run_step(name, fn, args, kwargs, undo=ON_COMMIT, cost=None, records=0,
+                          customers=None, touches=None, irreversible=False,
+                          on_commit=True, _committing=True)
 
     def _wait_for_approval(self, name: str, data: dict) -> None:
         deadline = time.time() + self.mesh.wait_for_approval_s
@@ -316,12 +412,13 @@ class Workflow:
 # ------------------------------------------------------------------
 # The decorator
 # ------------------------------------------------------------------
-UndoT = Union[str, HttpUndo, Callable[[Any], Any], None]
+UndoT = Union[str, HttpUndo, Snapshot, Callable[[Any], Any], None]
 
 
 def step(undo: UndoT = None, *, name: Optional[str] = None, cost: Optional[float] = None,
          records: int = 0, customers: Optional[list] = None, touches: Optional[list] = None,
-         irreversible: bool = False):
+         irreversible: bool = False, on_commit: bool = False,
+         meters: Optional[dict] = None, data: Optional[list] = None):
     """Mark a function as a workflow step.
 
     undo          URL, HttpUndo(url, body=...), a Python function (gets the
@@ -331,10 +428,16 @@ def step(undo: UndoT = None, *, name: Optional[str] = None, cost: Optional[float
     customers     customer ids it touches (G-03)
     touches       systems it touches (G-03)
     irreversible  cannot be undone: needs an approval gate (G-01 / G-04)
+    on_commit     run this step only if every other step succeeds (emails,
+                  messages, notifications): a failed run never sends it.
+                  Checked by guardrails when called; returns None.
+    meters        estimates for named budgets (G-08), e.g. {"llm_tokens": 1200}
+    data          data tags (G-11), e.g. ["pii"]
 
     Outside a workflow, the function just runs normally."""
-    if undo is None and not irreversible:
-        raise ValueError("a step needs undo=..., or irreversible=True (G-01: no undo, no run)")
+    if undo is None and not irreversible and not on_commit:
+        raise ValueError("a step needs undo=..., on_commit=True, or irreversible=True "
+                         "(G-01: no undo, no run)")
 
     def wrap(fn: Callable) -> Callable:
         step_name = name or fn.__name__
@@ -346,8 +449,10 @@ def step(undo: UndoT = None, *, name: Optional[str] = None, cost: Optional[float
                 return fn(*args, **kwargs)
             return wf.run_step(step_name, fn, args, kwargs, undo=undo, cost=cost,
                                records=records, customers=customers, touches=touches,
-                               irreversible=irreversible)
-        inner.a2a_step = {"name": step_name, "undo": undo, "irreversible": irreversible}
+                               irreversible=irreversible, on_commit=on_commit,
+                               meters=meters, data=data)
+        inner.a2a_step = {"name": step_name, "undo": undo, "irreversible": irreversible,
+                          "on_commit": on_commit}
         return inner
     return wrap
 
@@ -370,6 +475,38 @@ def idempotency_key() -> Optional[str]:
     """Key for the current step's 'do' call (see Workflow.idempotency_key)."""
     wf = _CURRENT.get()
     return wf.idempotency_key() if wf else None
+
+
+def _call_fitting(fn: Callable[..., Any], args: tuple, kwargs: dict) -> Any:
+    """Call fn with only the step arguments it asks for: read=lambda deal: ...
+    works on a step called as move_deal(deal, stage)."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    if any(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in params):
+        return fn(*args, **kwargs)
+    positional = [p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    names = {p.name for p in params if p.kind != p.POSITIONAL_ONLY}
+    use_args = args[:len(positional)]
+    taken = {p.name for p in positional[:len(use_args)]}
+    use_kwargs = {k: v for k, v in kwargs.items() if k in names and k not in taken}
+    return fn(*use_args, **use_kwargs)
+
+
+def _restorer(restore: Callable[[Any], Any], state: Any, name: str) -> Callable[[Any], Any]:
+    def undo(_result: Any) -> Any:
+        return restore(state)
+    undo.__name__ = f"restore_{name}"
+    return undo
+
+
+def report_meter(name: str, amount: float) -> None:
+    """Report real usage for a named budget (G-08), e.g. report_meter("llm_tokens", 1834).
+    Adds up if called more than once in the same step."""
+    wf = _CURRENT.get()
+    if wf is not None:
+        wf._actual_meters[name] = wf._actual_meters.get(name, 0.0) + float(amount)
 
 
 def undo_key() -> Optional[str]:

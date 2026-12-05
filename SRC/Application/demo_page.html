@@ -50,6 +50,11 @@ a{color:var(--fwd)} a:hover{color:var(--ink)}
 .demo{background:#fff;border-top:3px solid var(--ink);border-bottom:1px solid var(--rule);margin:30px 0 0;padding:34px 0 40px}
 .demo h2{font-variation-settings:var(--wide);font-weight:750;font-size:28px;margin:0 0 6px;letter-spacing:-.01em}
 .demo .lede{color:var(--ink-2);margin:0 0 22px}
+.wfs{display:flex;gap:0;margin:0 0 8px;border-bottom:2px solid var(--rule)}
+.wfs button{font:600 16px/1 var(--sans);font-variation-settings:"wdth" 110;padding:12px 18px 13px;border:0;background:none;color:var(--ink-2);cursor:pointer;margin-bottom:-2px;border-bottom:3px solid transparent}
+.wfs button[aria-selected="true"]{color:var(--ink);border-bottom-color:var(--fwd)}
+.wfs button:disabled{opacity:.45;cursor:not-allowed}
+.wfnote{color:var(--ink-2);font-size:15px;margin:10px 0 16px;min-height:1.4em}
 .picker{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:28px}
 .picker button{font:600 15px/1 var(--sans);padding:12px 16px;border:1.5px solid var(--rule);background:var(--paper);
   color:var(--ink);cursor:pointer;border-radius:2px}
@@ -80,6 +85,11 @@ a{color:var(--fwd)} a:hover{color:var(--ink)}
 .s-undone .dot{background:var(--undo);border-color:var(--undo);color:#fff}
 .s-undone .name{text-decoration:line-through;text-decoration-color:var(--undo);text-decoration-thickness:2px}
 .s-undo_failed .dot{border-color:var(--undo);border-style:dashed}
+.s-queued .dot{border-color:var(--fwd);border-style:dashed}
+.s-queued .state{color:var(--fwd)}
+.s-not_sent .dot{border-style:dashed;color:var(--ink-2)}
+.s-not_sent .name{color:var(--ink-2)}
+.s-sent_kept .dot{background:var(--guard-soft);border-color:var(--guard)}
 .s-failed .state,.s-undone .state,.s-undoing .state{color:var(--undo)}
 .s-blocked .state,.s-waiting .state,.s-refused .state{color:var(--guard)}
 .s-done .state{color:var(--fwd)}
@@ -178,15 +188,14 @@ footer .wrap{display:flex;flex-wrap:wrap;gap:10px 26px}
 
 <section class="demo" id="demo" aria-labelledby="demo-title">
   <div class="wrap">
-    <h2 id="demo-title">Break a trip booking and watch it put things back</h2>
-    <p class="lede measure">This runs on the real A2A-Mesh engine, writing to a real ledger. Pick what should happen to a four-step booking.</p>
-    <div class="picker" role="group" aria-label="Scenario">
-      <button data-s="trip" aria-pressed="false">Book a trip</button>
-      <button data-s="declined" aria-pressed="false">Card gets declined</button>
-      <button data-s="budget" aria-pressed="false">Goes over budget</button>
-      <button data-s="approval" aria-pressed="false">Needs a human OK</button>
-      <button data-s="crash" aria-pressed="false">Crash during the undo</button>
+    <h2 id="demo-title">Break an agent workflow and watch it put things back</h2>
+    <p class="lede measure">This runs on the real A2A-Mesh engine, writing to a real ledger. Pick a workflow, then what should happen to it.</p>
+    <div class="wfs" role="tablist" aria-label="Workflow">
+      <button role="tab" data-w="trip" aria-selected="true">Trip booking</button>
+      <button role="tab" data-w="onboard" aria-selected="false">Employee onboarding</button>
     </div>
+    <p class="wfnote" id="wfnote"></p>
+    <div class="picker" id="picker" role="group" aria-label="Scenario"></div>
 
     <div class="track" id="track" aria-live="polite">
       <div class="lane fwd" aria-hidden="true"><i id="fwdbar" style="width:0%"></i></div>
@@ -204,7 +213,7 @@ footer .wrap{display:flex;flex-wrap:wrap;gap:10px 26px}
     <div class="panes">
       <div class="pane">
         <h3>In the outside world</h3>
-        <ul class="world" id="world"><li class="empty">Nothing booked or charged yet.</li></ul>
+        <ul class="world" id="world"><li class="empty">Nothing changed yet.</li></ul>
       </div>
       <div class="pane">
         <h3>The ledger, as it is written</h3>
@@ -220,7 +229,7 @@ footer .wrap{display:flex;flex-wrap:wrap;gap:10px 26px}
     <h2>What happens when a step fails</h2>
     <p class="measure" style="color:var(--ink-2)">Three things, for every step of every workflow.</p>
     <ol class="steps3">
-      <li><h3>Each step comes with its undo</h3><p>A booking with its cancel, a charge with its refund, a database write with its delete. A step without an undo does not run.</p></li>
+      <li><h3>Each step comes with its way back</h3><p>A booking with its cancel, a charge with its refund, a record update with its earlier value, an email held until the run succeeds. A step with no way back does not run.</p></li>
       <li><h3>Each step is checked before it runs</h3><p>Policy and workflow guardrails: budget, how many customers or systems it touches, step order, runaway loops, time, and a human OK for anything irreversible.</p></li>
       <li><h3>If anything fails, it is put back</h3><p>Finished steps are undone newest first. Every action is written to a tamper-evident ledger first, so a crash mid-undo is finished by recovery, and nothing is undone twice.</p></li>
     </ol>
@@ -247,7 +256,7 @@ footer .wrap{display:flex;flex-wrap:wrap;gap:10px 26px}
 
 <section class="block" id="guardrails">
   <div class="wrap">
-    <h2>Seven guardrails for what a workflow does</h2>
+    <h2>Eleven guardrails for what a workflow does</h2>
     <dl class="guards">
       <dt>G-01</dt><dd><b>No undo, no run</b>A step with no way back is refused, unless a human approves it.</dd>
       <dt>G-02</dt><dd><b>Budget</b>A step that would push the run over its spend limit is blocked before it runs.</dd>
@@ -256,6 +265,10 @@ footer .wrap{display:flex;flex-wrap:wrap;gap:10px 26px}
       <dt>G-05</dt><dd><b>Step order</b>Steps that must come first, do.</dd>
       <dt>G-06</dt><dd><b>Runaway loops</b>A step repeated too often halts the run.</dd>
       <dt>G-07</dt><dd><b>Time limit</b>A run that takes too long is halted and put back.</dd>
+      <dt>G-08</dt><dd><b>Named budgets</b>Limits on LLM tokens, API calls or anything countable, checked before and after each step.</dd>
+      <dt>G-09</dt><dd><b>Allowed systems</b>A run may touch only the systems on its list.</dd>
+      <dt>G-10</dt><dd><b>Time window</b>Steps run only on the allowed days and hours.</dd>
+      <dt>G-11</dt><dd><b>Sensitive data</b>Steps that handle personal data wait for a human OK.</dd>
     </dl>
   </div>
 </section>
@@ -277,7 +290,7 @@ mesh = Mesh(<span class="c">"https://your-a2a-mesh"</span>, guardrails=<span cla
 <span class="k">with</span> mesh.workflow(<span class="c">"book_trip"</span>):
     book_flight(trip)
     charge_card(trip)   <span class="c"># if this fails, the flight is released</span></pre>
-    <p class="measure" style="color:var(--ink-2)">Works with plain Python, LangGraph, any HTTP service, Stripe and SQL databases.</p>
+    <p class="measure" style="color:var(--ink-2)">Works with plain Python, LangGraph, any HTTP service, Stripe and SQL databases. For updates, a snapshot puts the earlier value back; for emails and messages, <code>on_commit=True</code> holds them until the whole run succeeds.</p>
   </div>
 </section>
 
@@ -314,12 +327,24 @@ mesh = Mesh(<span class="c">"https://your-a2a-mesh"</span>, guardrails=<span cla
 </footer>
 
 <script>
-const STEPS=[["book_flight","Book flight","F"],["book_hotel","Book hotel","H"],["charge_card","Charge card","C"],["send_confirmation","Send confirmation","E"]];
+const WF={
+ trip:{note:"Four steps across an airline, a hotel and a bank.",
+  steps:[["book_flight","Book flight","F"],["book_hotel","Book hotel","H"],["charge_card","Charge card","C"],["send_confirmation","Send confirmation","E"]],
+  scenarios:[["trip","Book a trip"],["declined","Card gets declined"],["budget","Goes over budget"],["approval","Needs a human OK"],["crash","Crash during the undo"]]},
+ onboard:{note:"No money involved: an HR record, a team roster update, Slack, and a welcome email.",
+  steps:[["create_hr_record","Create HR record","R"],["update_roster","Update team roster","T"],["add_to_slack","Add to Slack","S"],["send_welcome","Welcome email","E"]],
+  scenarios:[["onboard","Onboard Priya"],["slack_down","Slack invite fails"]]}
+};
+let wfKey="trip";
 const WORDS={pending:"Not started",running:"Running",done:"Done",failed:"Failed",blocked:"Blocked before it ran",
-  waiting:"Waiting for your OK",refused:"Refused",undoing:"Undoing",undone:"Undone",undo_failed:"Undo failed, retrying"};
-const DONE_WORD={book_flight:"Seat booked",book_hotel:"Room booked",charge_card:"Card charged",send_confirmation:"Email sent"};
-const UNDONE_WORD={book_flight:"Seat released",book_hotel:"Room released",charge_card:"Refunded"};
-const WORLD_LABEL={seats:"Flight",rooms:"Hotel",payments:"Payment",emails:"Email"};
+  waiting:"Waiting for your OK",refused:"Refused",undoing:"Undoing",undone:"Undone",undo_failed:"Undo failed, retrying",
+  queued:"Held until the rest succeeds",not_sent:"Never sent",sent_kept:"Sent, cannot be unsent"};
+const DONE_WORD={book_flight:"Seat booked",book_hotel:"Room booked",charge_card:"Card charged",send_confirmation:"Email sent",
+  create_hr_record:"Record created",update_roster:"Roster updated",add_to_slack:"Added to Slack",send_welcome:"Email sent"};
+const UNDONE_WORD={book_flight:"Seat released",book_hotel:"Room released",charge_card:"Refunded",
+  create_hr_record:"Record deleted",update_roster:"Roster restored",add_to_slack:"Removed from Slack"};
+const WORLD_LABEL={seats:"Flight",rooms:"Hotel",payments:"Payment",emails:"Email",hr:"HR",roster:"Roster",slack:"Slack"};
+const GONE_LABEL={payments:"Refunded",roster:"Replaced",hr:"Deleted",slack:"Removed"};
 const FINAL=["completed","rolled_back","error","failed","compensation_failed"];
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const $=id=>document.getElementById(id);
@@ -328,7 +353,7 @@ let run=null,timer=null,seen={},busy=false;
 function buildTrack(){
   const t=$("track");
   t.querySelectorAll(".station").forEach(n=>n.remove());
-  STEPS.forEach(([n,l,ch])=>{
+  WF[wfKey].steps.forEach(([n,l,ch])=>{
     const d=document.createElement("div");d.className="station s-pending";d.id="st-"+n;
     d.innerHTML=`<div class="dot" aria-hidden="true">${ch}</div><div><div class="name">${esc(l)}</div><div class="state">${WORDS.pending}</div></div>`;
     t.appendChild(d);
@@ -337,6 +362,17 @@ function buildTrack(){
 }
 function setPicker(dis,active){
   document.querySelectorAll(".picker button").forEach(b=>{b.disabled=dis;b.setAttribute("aria-pressed",b.dataset.s===active?"true":"false");});
+  document.querySelectorAll(".wfs button").forEach(b=>{b.disabled=dis;});
+}
+function showWorkflow(k){
+  wfKey=k; seen={};
+  document.querySelectorAll(".wfs button").forEach(b=>b.setAttribute("aria-selected",b.dataset.w===k?"true":"false"));
+  $("wfnote").textContent=WF[k].note;
+  $("picker").innerHTML=WF[k].scenarios.map(([key,label])=>`<button data-s="${key}" aria-pressed="false">${esc(label)}</button>`).join("");
+  document.querySelectorAll(".picker button").forEach(b=>b.addEventListener("click",()=>start(b.dataset.s)));
+  buildTrack(); renderWorld({});
+  $("notes").innerHTML="";$("tape").innerHTML="";$("meta").textContent="";$("ask").classList.remove("on");
+  $("status").className="status";$("status").textContent="Pick a scenario to start.";
 }
 async function start(s){
   if(busy)return; busy=true; seen={}; setPicker(true,s); buildTrack();
@@ -371,7 +407,7 @@ function render(d){
     if(s.state==="undone")undone++;
   });
   // forward line: from the first station to the furthest one the run reached
-  const stopAt=d.steps.findIndex(s=>["failed","blocked","refused","waiting","running"].includes(s.state));
+  const stopAt=d.steps.findIndex(s=>["failed","blocked","refused","waiting","running","queued","not_sent"].includes(s.state));
   const reach=Math.max(0,stopAt>=0?stopAt:done-1);
   $("fwdbar").style.width=(reach/3*100)+"%";
   // undo line: starts at that station and travels back one station per undo
@@ -401,15 +437,15 @@ function renderWorld(w){
   Object.entries(w||{}).forEach(([k,items])=>items.forEach(it=>{seen[k+"|"+it]={k,it};}));
   const rows=Object.values(seen).map(({k,it})=>{
     const live=(w[k]||[]).includes(it);
-    return `<li class="${live?"":"gone"}"><span class="what">${esc(it)}</span><span class="tag">${live?esc(WORLD_LABEL[k]||k):(k==="payments"?"Refunded":"Released")}</span></li>`;});
-  $("world").innerHTML=rows.length?rows.join(""):'<li class="empty">Nothing booked or charged yet.</li>';
+    return `<li class="${live?"":"gone"}"><span class="what">${esc(it)}</span><span class="tag">${live?esc(WORLD_LABEL[k]||k):esc(GONE_LABEL[k]||"Released")}</span></li>`;});
+  $("world").innerHTML=rows.length?rows.join(""):'<li class="empty">Nothing changed yet.</li>';
 }
-document.querySelectorAll(".picker button").forEach(b=>b.addEventListener("click",()=>start(b.dataset.s)));
+document.querySelectorAll(".wfs button").forEach(b=>b.addEventListener("click",()=>{if(!busy)showWorkflow(b.dataset.w);}));
 document.querySelectorAll("#ask button").forEach(b=>b.addEventListener("click",async()=>{
   $("ask").classList.remove("on");$("status").textContent=b.dataset.d==="1"?"Allowed. Sending...":"Refused. Putting things back...";
   await fetch("/demo/runs/"+run+"/decision",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({approve:b.dataset.d==="1"})});
 }));
-buildTrack();
+showWorkflow("trip");
 </script>
 </body>
 </html>

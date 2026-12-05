@@ -28,14 +28,18 @@ CONFIG_KEY = "a2a_workflow"
 def mesh_node(fn: Optional[Callable] = None, *, undo: Any = None, name: Optional[str] = None,
               cost: Optional[float] = None, records: int = 0,
               customers: Optional[list] = None, touches: Optional[list] = None,
-              irreversible: bool = False):
+              irreversible: bool = False, meters: Optional[dict] = None,
+              data: Optional[list] = None):
     """Decorate a LangGraph node function (state -> update dict).
-    Same options as @step. The node's return value is passed to its undo."""
+    Same options as @step (undo can also be a snapshot from
+    a2a_mesh.strategies). The node's return value is passed to its undo.
+    on_commit is not offered for nodes: a later node may need the result."""
 
     def wrap(f: Callable) -> Callable:
         node_name = name or f.__name__
         guarded = step(undo=undo, name=node_name, cost=cost, records=records,
-                       customers=customers, touches=touches, irreversible=irreversible)(f)
+                       customers=customers, touches=touches, irreversible=irreversible,
+                       meters=meters, data=data)(f)
 
         def node(state, config=None):
             wf = None

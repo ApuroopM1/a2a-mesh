@@ -55,7 +55,42 @@ with mesh.workflow("book_trip"):
 | `undo=some_function` (gets the step's return value) | The SDK | No: flagged `compensation_failed`, with an alert |
 | `irreversible=True` (no undo) | Nobody: needs an approval gate (G-04) | n/a |
 
-A step with no undo that is not marked irreversible is refused (G-01).
+| `undo=snapshot(read=..., restore=...)` | The SDK puts back the value saved before the step | No (use `restore_url=` for yes) |
+| `undo=version(read_version=..., restore_version=...)` | The SDK goes back to the earlier version | No (use `restore_url=` for yes) |
+| `on_commit=True` (no undo needed) | Runs only after every other step succeeded | n/a: never sent if the run fails |
+
+A step with no undo, not on-commit and not marked irreversible is refused (G-01).
+
+## Rollback for any workflow, not just payments
+
+Most agent steps fall into one of four kinds. Each has a way back:
+
+| Kind of step | Examples | Use |
+|---|---|---|
+| Has an opposite action | book / cancel, create / delete | `undo=` a URL, `HttpUndo` or a function |
+| Overwrites data | CRM field, config, team roster | `undo=snapshot(...)` |
+| Has version history | documents, files, wiki pages | `undo=version(...)` |
+| Cannot be taken back once done | emails, Slack messages, notifications | `on_commit=True` |
+
+```python
+from a2a_mesh import step, report_meter
+from a2a_mesh.strategies import snapshot
+
+@step(undo=snapshot(read=lambda deal: {"id": deal, "stage": crm.stage(deal)},
+                    restore=lambda s: crm.set_stage(s["id"], s["stage"])), cost=0)
+def move_deal(deal, stage):
+    crm.set_stage(deal, stage)
+
+@step(on_commit=True)
+def tell_the_team(msg):
+    slack.post("#sales", msg)          # only if the whole run succeeds
+
+@step(undo="https://svc/llm/discard", cost=0, meters={"llm_tokens": 3000})
+def draft_proposal(deal):
+    text, used = llm.write(deal)
+    report_meter("llm_tokens", used)   # real usage, checked against G-08
+    return text
+```
 
 ## Guardrail options on a step
 
@@ -70,7 +105,12 @@ Attach a guardrail set with `Mesh(..., guardrails="checkout_guardrails")`.
 |---|---|
 | Step blocked (policy, G-01, G-02, G-05) | `StepBlocked`; earlier steps rolled back |
 | Run halted (G-03, G-06, G-07, real cost over budget) | `WorkflowHalted`; everything rolled back |
-| Approval needed (G-04) | The SDK waits (default 15 min). Approved: the step runs. Denied or no answer: rolled back |
+| Approval needed (G-04, G-11) | The SDK waits (default 15 min). Approved: the step runs. Denied or no answer: rolled back |
+
+Newer guardrails: **G-08** named budgets (`meters={"llm_tokens": ...}` on a step,
+`report_meter(...)` inside it), **G-09** allowed systems (`touches=[...]`),
+**G-10** time window (days and hours), **G-11** sensitive data (`data=["pii"]`
+needs a human OK).
 
 Inside a step, call `report_cost(amount)` to report the real cost. It is
 checked against the budget mid-run.

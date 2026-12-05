@@ -25,12 +25,17 @@ Undo can be:
   - a Python function: the SDK calls it with the step's return value
     (runs in this process; if the process dies mid-rollback, the run is
     flagged compensation_failed and an alert is raised)
+  - a snapshot (a2a_mesh.strategies.snapshot / version): put back what was
+    there before; for updates, edits and config changes
+  - on_commit=True instead of an undo: the step runs only if everything else
+    succeeded (emails, messages), so a failed run never sends it
   - None: only for irreversible=True steps (they need an approval gate)
 """
 
 from .client import (
     ApprovalPending,
     HttpUndo,
+    Snapshot,
     Mesh,
     MeshError,
     StepBlocked,
@@ -39,13 +44,15 @@ from .client import (
     current_workflow,
     idempotency_key,
     report_cost,
+    report_meter,
     step,
     undo_key,
 )
 
 __all__ = [
-    "Mesh", "Workflow", "step", "HttpUndo", "report_cost", "idempotency_key", "undo_key",
+    "Mesh", "Workflow", "step", "HttpUndo", "Snapshot", "report_cost", "report_meter",
+    "idempotency_key", "undo_key",
     "current_workflow",
     "MeshError", "StepBlocked", "WorkflowHalted", "ApprovalPending",
 ]
-__version__ = "0.3.0"
+__version__ = "0.4.0"

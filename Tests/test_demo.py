@@ -122,7 +122,7 @@ print("\nDEMO: page and access")
 print("-" * 64)
 page = client.get("/demo")
 check("/demo serves the landing page without an API key (auth is on)",
-      page.status_code == 200 and "Break a trip booking" in page.text)
+      page.status_code == 200 and "Break an agent workflow" in page.text and "Employee onboarding" in page.text)
 check("the demo API is open too", client.post("/demo/runs", json={"scenario": "nope"}).status_code == 422)
 check("the rest of the engine still needs a key", client.get("/approvals").status_code == 401)
 check("the internal demo key never appears in the page", "a2a_demo_" not in page.text)
@@ -152,6 +152,22 @@ check("Needs a human OK, refused: email never sent, everything else undone",
       d["status"] == "rolled_back" and states(d) == ["undone", "undone", "undone", "refused"]
       and left(d) == {})
 check("the ledger lines carry hash fragments", all(l["hash"] for l in d["ledger"]))
+
+print("\nDEMO: employee onboarding (no money: snapshot restore and an on-commit email)")
+print("-" * 64)
+d = run("onboard")
+check("Onboard Priya: all four steps done, roster updated, welcome email sent last",
+      d["status"] == "completed" and states(d) == ["done"] * 4
+      and d["world"]["roster"] == ["Platform team: 8 members, incl. Priya"]
+      and d["world"]["emails"] == ["Welcome email to Priya"]
+      and [l["text"] for l in d["ledger"]][-2] == "send_welcome finished")
+d = run("slack_down")
+check("Slack invite fails: roster restored from its snapshot, HR record deleted",
+      d["status"] == "rolled_back" and d["world"]["roster"] == ["Platform team: 7 members"]
+      and d["world"]["hr"] == [] and states(d)[:3] == ["undone", "undone", "failed"])
+check("...and the welcome email was never sent",
+      d["world"]["emails"] == [] and states(d)[3] == "not_sent"
+      and any("restored the earlier value" in l["text"] for l in d["ledger"]))
 
 print("\nDEMO: isolation and limits")
 print("-" * 64)

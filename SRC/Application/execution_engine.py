@@ -253,6 +253,18 @@ def _undo_one(execution_id: str, workflow_id: str, agent: str,
         undo_action = str(target) if target else f"undo_{agent}"
     key = _idem_key(execution_id, agent)
 
+    if isinstance(target, dict) and target.get("mode") == "on_commit":
+        # a step that runs only when the rest succeeded (e.g. an email). If it
+        # already ran and a later on-commit step then failed, it cannot be taken
+        # back: record that plainly instead of pretending it was undone.
+        append_event(execution_id=execution_id, workflow_id=workflow_id,
+                     event_type=CompEventType.CompensationFired.value, agent_id=agent,
+                     payload={"undo_action": "none", "called": False, "mode": "on_commit",
+                              "idempotency_key": key,
+                              "note": "on-commit step already ran; it cannot be taken back"})
+        return {"agent": agent, "undo_action": "none", "called": False, "ok": True,
+                "attempts": 0, "note": "on-commit step already ran"}
+
     if isinstance(target, dict) and target.get("mode") == "local":
         # an SDK step whose undo is a Python function: only the SDK process
         # can run it. Record that honestly; the SDK finishes it via /undo.
@@ -386,6 +398,8 @@ class StepIn(BaseModel):
     touches: list[str] = []                  # G-03 (systems)
     irreversible: bool = False               # G-01 / G-04
     sdk_driven: bool = False                 # SDK runs the rollback itself (Phase 2)
+    meters: dict[str, float] = {}            # G-08 estimates, e.g. {"llm_tokens": 1200}
+    data: list[str] = []                     # G-11 data tags, e.g. ["pii"]
 
 
 def _trip_payload(t: "guardrails.Trip") -> dict[str, Any]:
@@ -432,7 +446,7 @@ def _apply_guardrails(body: StepIn) -> Optional[JSONResponse]:
     spec = guardrails.StepSpec(step=body.agent_id, has_undo=body.agent_id in comp_map,
                                irreversible=body.irreversible, cost=body.cost,
                                records=body.records, customers=body.customers,
-                               touches=body.touches)
+                               touches=body.touches, meters=body.meters, data=body.data)
     v = guardrails.evaluate_step(run, gset, spec)
 
     if v.outcome == "pass":
@@ -929,7 +943,8 @@ def post_event_with_autocompensate(body: EventIn):
             gset = guardrails.get_set(run.set_id, run.version)
             actual = (body.payload or {}).get("actual_cost")
             v = guardrails.complete_step(run, gset, body.agent_id,
-                                         actual_cost=float(actual) if actual is not None else None)
+                                         actual_cost=float(actual) if actual is not None else None,
+                                         actual_meters=(body.payload or {}).get("actual_meters"))
             for w in v.warnings:
                 result.setdefault("guardrail_warnings", []).append(_trip_payload(w))
             if v.outcome == "halt":
@@ -1382,7 +1397,8 @@ def _rebuild_run(execution_id: str) -> Optional["guardrails.RunState"]:
         elif et == EventType.AgentCompleted and e.agent_id and gset is not None:
             actual = pl.get("actual_cost")
             guardrails.complete_step(run, gset, e.agent_id,
-                                     actual_cost=float(actual) if actual is not None else None)
+                                     actual_cost=float(actual) if actual is not None else None,
+                                     actual_meters=pl.get("actual_meters"))
         elif et in ("AgentFailed", "WorkflowHalted", "WorkflowCompensated"):
             guardrails.mark_halted(run)
     return guardrails.register_run(run) if run else None

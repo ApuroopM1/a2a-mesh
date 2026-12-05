@@ -41,14 +41,26 @@ WINDOW_S = 600
 KEEP_S = 1800
 
 SCENARIOS = {
+    # trip booking
     "trip": "Book a trip",
     "declined": "Card gets declined",
     "budget": "Goes over budget",
     "approval": "Needs a human OK",
     "crash": "Crash during the undo",
+    # employee onboarding (no money involved)
+    "onboard": "Onboard Priya",
+    "slack_down": "Slack invite fails",
 }
-STEPS = [("book_flight", "Book flight"), ("book_hotel", "Book hotel"),
-         ("charge_card", "Charge card"), ("send_confirmation", "Send confirmation")]
+TRIP_STEPS = [("book_flight", "Book flight"), ("book_hotel", "Book hotel"),
+              ("charge_card", "Charge card"), ("send_confirmation", "Send confirmation")]
+ONBOARD_STEPS = [("create_hr_record", "Create HR record"), ("update_roster", "Update team roster"),
+                 ("add_to_slack", "Add to Slack"), ("send_welcome", "Welcome email")]
+STEPS = TRIP_STEPS                       # kept for older callers
+ONBOARD = ("onboard", "slack_down")
+
+
+def _steps_for(scenario: str):
+    return ONBOARD_STEPS if scenario in ONBOARD else TRIP_STEPS
 
 
 # ------------------------------------------------------------------
@@ -60,9 +72,17 @@ class _World:
         self.items: dict[str, dict[str, list[str]]] = {}      # run -> resource -> items
         self.applied: set[str] = set()                        # idempotency keys already applied
 
-    def new(self, run_id: str) -> None:
+    def new(self, run_id: str, onboarding: bool = False) -> None:
         with self.lock:
-            self.items[run_id] = {"seats": [], "rooms": [], "payments": [], "emails": []}
+            if onboarding:
+                self.items[run_id] = {"hr": [], "roster": ["Platform team: 7 members"],
+                                      "slack": [], "emails": []}
+            else:
+                self.items[run_id] = {"seats": [], "rooms": [], "payments": [], "emails": []}
+
+    def set(self, run_id: str, resource: str, items: list) -> None:
+        with self.lock:
+            self.items.setdefault(run_id, {})[resource] = list(items)
 
     def add(self, run_id: str, resource: str, item: str) -> None:
         with self.lock:
@@ -107,6 +127,10 @@ def undo_call(url: str, json: Optional[dict] = None, headers: Optional[dict] = N
     body = json or {}
     resource = url.split("://", 1)[1].strip("/")
     key = (headers or {}).get("Idempotency-Key") or body.get("idempotency_key") or ""
+    if resource == "roster":                       # a snapshot restore: put the old list back
+        st = body.get("state") or {}
+        WORLD.set(st.get("run", ""), "roster", st.get("roster", []))
+        return _Resp({"action": "roster restored", "state": {"restored": st.get("roster")}})
     applied = WORLD.undo(body.get("run", ""), resource, body.get("item", ""), key)
     return _Resp({"action": f"released {body.get('item')}", "state": {"applied": applied}})
 
@@ -210,6 +234,49 @@ def _steps(run_id: str):
     return book_flight, book_hotel, charge_card, send_confirmation
 
 
+def _onboarding_steps(run_id: str):
+    """Four onboarding steps: a create, a snapshot-restored update, a step that
+    may fail, and an email that only goes out if everything succeeded."""
+    from a2a_mesh import HttpUndo, step
+    from a2a_mesh.strategies import snapshot
+
+    def pause():
+        if STEP_PAUSE_S > 0:
+            time.sleep(STEP_PAUSE_S)
+
+    @step(undo=HttpUndo("demo://hr", body=lambda r: {"run": run_id, "item": r["record"]}),
+          cost=0, name="create_hr_record", touches=["hr"])
+    def create_hr_record():
+        pause()
+        rec = "Employee record: Priya Sharma"
+        WORLD.add(run_id, "hr", rec)
+        return {"record": rec}
+
+    @step(undo=snapshot(read=lambda: {"run": run_id, "roster": WORLD.view(run_id).get("roster", [])},
+                        restore_url="demo://roster"),
+          cost=0, name="update_roster", touches=["hr"])
+    def update_roster():
+        pause()
+        WORLD.set(run_id, "roster", ["Platform team: 8 members, incl. Priya"])
+
+    @step(undo=HttpUndo("demo://slack", body=lambda r: {"run": run_id, "item": r["member"]}),
+          cost=0, name="add_to_slack", touches=["slack"])
+    def add_to_slack(fail: bool = False):
+        pause()
+        if fail:
+            raise RuntimeError("Slack returned 503: service unavailable")
+        member = "#platform: Priya added"
+        WORLD.add(run_id, "slack", member)
+        return {"member": member}
+
+    @step(on_commit=True, name="send_welcome", touches=["email"])
+    def send_welcome():
+        pause()
+        WORLD.add(run_id, "emails", "Welcome email to Priya")
+
+    return create_hr_record, update_roster, add_to_slack, send_welcome
+
+
 def _note(run: dict, text: str) -> None:
     run["notes"].append({"at": time.time(), "text": text})
 
@@ -234,6 +301,26 @@ def _execute(run_id: str) -> None:
                         raise _Crash()
                 return real_post(path, json)
             mesh._post = dying
+
+        if sc in ONBOARD:
+            create_hr_record, update_roster, add_to_slack, send_welcome = _onboarding_steps(run_id)
+            wf = mesh.workflow("demo_onboarding")
+            try:
+                with wf:
+                    run["execution_id"] = wf.execution_id
+                    create_hr_record()
+                    update_roster()
+                    send_welcome()             # queued: goes out only if all else succeeds
+                    add_to_slack(fail=sc == "slack_down")
+                run["status"] = "completed"
+                _note(run, "Every step finished, then the welcome email went out.")
+            except Exception as e:
+                run["status"] = "rolled_back" if wf.status == "compensated" else (wf.status or "failed")
+                _note(run, f"{e}.")
+                if wf.status == "compensated":
+                    _note(run, "The roster was put back to 7 members from its snapshot, and the "
+                               "HR record was deleted. The welcome email was never sent.")
+            return
 
         wf = mesh.workflow("demo_trip")
         try:
@@ -325,6 +412,8 @@ def _line(e) -> Optional[str]:
     t = e.event_type
     if t == "WorkflowStarted":
         return "run started"
+    if t == "AgentStarted" and pl.get("on_commit"):
+        return f"{a} checked, held until everything else succeeds"
     if t == "AgentStarted":
         return f"{a} started"
     if t == "AgentCompleted":
@@ -342,7 +431,10 @@ def _line(e) -> Optional[str]:
     if t == "CompensationIntent":
         return f"undo {a}: about to call"
     if t == "CompensationFired":
-        return f"undo {a}: done"
+        if pl.get("mode") == "on_commit":
+            return f"{a}: already sent, cannot be taken back"
+        return f"undo {a}: restored the earlier value" if "restor" in str(pl.get("undo_action", "")) \
+            else f"undo {a}: done"
     if t == "CompensationFailed":
         return f"undo {a}: failed, will retry"
     if t == "WorkflowCompensated":
@@ -356,7 +448,8 @@ def _view(run_id: str) -> dict:
     run = RUNS.get(run_id)
     if not run:
         raise HTTPException(404, "This demo run has expired. Start a new one.")
-    steps = {name: "pending" for name, _ in STEPS}
+    step_list = _steps_for(run["scenario"])
+    steps = {name: "pending" for name, _ in step_list}
     lines = []
     eid = run.get("execution_id")
     awaiting = False
@@ -365,6 +458,10 @@ def _view(run_id: str) -> dict:
             a, t = e.agent_id, e.event_type
             if a in steps and t in _STEP_STATE:
                 steps[a] = _STEP_STATE[t]
+                if t == "AgentStarted" and (e.payload or {}).get("on_commit") and steps[a] == "running":
+                    steps[a] = "queued"
+                if t == "CompensationFired" and (e.payload or {}).get("mode") == "on_commit":
+                    steps[a] = "sent_kept"
             if t == "GuardrailTripped" and a in steps and (e.payload or {}).get("action") == "block":
                 steps[a] = "blocked"
             if t == "ApprovalDecided" and a in steps:
@@ -377,9 +474,11 @@ def _view(run_id: str) -> dict:
     status = run["status"]
     if status == "running" and awaiting:
         status = "awaiting_approval"
+    if status in ("rolled_back", "failed", "error"):
+        steps = {k: ("not_sent" if v == "queued" else v) for k, v in steps.items()}
     return {"run_id": run_id, "scenario": run["scenario"], "status": status,
             "execution_id": eid, "steps": [{"name": n, "label": l, "state": steps[n]}
-                                           for n, l in STEPS],
+                                           for n, l in step_list],
             "world": WORLD.view(run_id), "ledger": lines, "notes": run["notes"]}
 
 
@@ -402,7 +501,7 @@ def start_run(body: StartIn, request: Request):
     _cleanup(now)
     _rate_limit(_visitor(request), now)
     run_id = uuid.uuid4().hex[:12]
-    WORLD.new(run_id)
+    WORLD.new(run_id, onboarding=body.scenario in ONBOARD)
     with _RUNS_LOCK:
         RUNS[run_id] = {"scenario": body.scenario, "status": "running", "notes": [],
                         "started_at": now, "execution_id": None}

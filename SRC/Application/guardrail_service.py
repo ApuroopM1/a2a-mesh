@@ -88,6 +88,29 @@ class TimeCfg(BaseModel):                # G-07
     on_trip: Action = Action.halt_and_rollback
 
 
+class MetersCfg(BaseModel):              # G-08 named budgets (tokens, API calls, ...)
+    limits: dict[str, float]             # e.g. {"llm_tokens": 50000, "api_calls": 200}
+    on_trip: Action = Action.block       # before a step; after a step it always halts
+
+
+class AllowedSystemsCfg(BaseModel):      # G-09 the only systems a run may touch
+    systems: list[str]
+    on_trip: Action = Action.block
+
+
+class TimeWindowCfg(BaseModel):          # G-10 when steps may run
+    days: list[int] = Field(default_factory=lambda: [0, 1, 2, 3, 4])   # Monday = 0
+    start_hour: int = 9                  # inclusive, local time
+    end_hour: int = 18                   # exclusive, local time
+    utc_offset_minutes: int = 0          # e.g. 330 for India (UTC+5:30)
+    on_trip: Action = Action.block
+
+
+class SensitiveDataCfg(BaseModel):       # G-11 steps handling sensitive data
+    tags: list[str] = Field(default_factory=lambda: ["pii"])
+    on_trip: Action = Action.pause_for_approval
+
+
 class Guardrails(BaseModel):
     no_undo_no_run: NoUndoCfg = Field(default_factory=NoUndoCfg)
     budget: Optional[BudgetCfg] = None
@@ -96,6 +119,10 @@ class Guardrails(BaseModel):
     step_order: Optional[StepOrderCfg] = None
     runaway: Optional[RunawayCfg] = None
     time_budget: Optional[TimeCfg] = None
+    meters: Optional[MetersCfg] = None
+    allowed_systems: Optional[AllowedSystemsCfg] = None
+    time_window: Optional[TimeWindowCfg] = None
+    sensitive_data: Optional[SensitiveDataCfg] = None
 
 
 class GuardrailSet(BaseModel):
@@ -118,6 +145,8 @@ class StepSpec(BaseModel):
     records: int = 0
     customers: list[str] = Field(default_factory=list)   # customer ids touched
     touches: list[str] = Field(default_factory=list)     # systems touched
+    meters: dict[str, float] = Field(default_factory=dict)  # G-08 estimates, e.g. {"llm_tokens": 1200}
+    data: list[str] = Field(default_factory=list)        # G-11 data tags, e.g. ["pii"]
 
 
 # ------------------------------------------------------------------
@@ -169,6 +198,7 @@ class RunState(BaseModel):
     records: int = 0
     systems: set[str] = Field(default_factory=set)
     customers: set[str] = Field(default_factory=set)
+    meters: dict[str, float] = Field(default_factory=dict)
     steps_started: int = 0
     repeats: dict[str, int] = Field(default_factory=dict)
     completed: list[str] = Field(default_factory=list)
@@ -353,6 +383,43 @@ def evaluate_step(run: RunState, gset: GuardrailSet, spec: StepSpec,
             _trip(raw, "G-03", "blast_radius", b.on_trip, "too many records changed",
                   limit=b.max_records, actual=records)
 
+    # G-08 named budgets (projected, on the step's declared estimates)
+    if g.meters:
+        for name, limit in g.meters.limits.items():
+            est = spec.meters.get(name)
+            if est is not None and run.meters.get(name, 0.0) + est > limit:
+                _trip(raw, "G-08", "meters", g.meters.on_trip,
+                      f"'{name}' budget would be exceeded",
+                      limit=limit, actual=run.meters.get(name, 0.0) + est)
+
+    # G-09 allowed systems
+    if g.allowed_systems:
+        outside = sorted(set(spec.touches) - set(g.allowed_systems.systems))
+        if outside:
+            _trip(raw, "G-09", "allowed_systems", g.allowed_systems.on_trip,
+                  f"step '{spec.step}' touches systems outside the allowed list: {outside}",
+                  limit=g.allowed_systems.systems, actual=outside)
+        elif not spec.touches:
+            warnings.append(Trip(guardrail="G-09", name="allowed_systems", action=Action.warn,
+                                 reason=f"step '{spec.step}' declares no systems; not checked"))
+
+    # G-10 time window
+    if g.time_window:
+        w = g.time_window
+        local = time.gmtime(now + w.utc_offset_minutes * 60)
+        if local.tm_wday not in w.days or not (w.start_hour <= local.tm_hour < w.end_hour):
+            _trip(raw, "G-10", "time_window", w.on_trip,
+                  f"outside the allowed window ({w.start_hour}:00 to {w.end_hour}:00, "
+                  f"days {w.days})", limit=[w.start_hour, w.end_hour],
+                  actual=f"day {local.tm_wday} {local.tm_hour:02d}:{local.tm_min:02d}")
+
+    # G-11 sensitive data needs a human OK
+    if g.sensitive_data and spec.step not in run.approved:
+        hit = sorted(set(spec.data) & set(g.sensitive_data.tags))
+        if hit and not any(t.action == Action.pause_for_approval for t in raw):
+            _trip(raw, "G-11", "sensitive_data", g.sensitive_data.on_trip,
+                  f"step '{spec.step}' handles {hit} and needs approval", actual=hit)
+
     # G-04 approval gate (configured steps or cost threshold)
     if g.approval and spec.step not in run.approved and not any(t.guardrail == "G-04" for t in raw):
         by_step = spec.step in g.approval.steps
@@ -395,7 +462,8 @@ def start_step(run: RunState, spec: StepSpec, now: Optional[float] = None) -> No
 
 def complete_step(run: RunState, gset: GuardrailSet, step: str,
                   actual_cost: Optional[float] = None, now: Optional[float] = None,
-                  force_enforce: bool = False) -> Verdict:
+                  force_enforce: bool = False,
+                  actual_meters: Optional[dict[str, float]] = None) -> Verdict:
     """Fold a finished step into the counters. If actual values break G-02 or
     G-03 mid-run, the verdict is 'halt' (always halt: the step already ran)."""
     spec = run.in_flight.pop(step, StepSpec(step=step))
@@ -404,6 +472,8 @@ def complete_step(run: RunState, gset: GuardrailSet, step: str,
     run.records += spec.records
     run.systems |= set(spec.touches)
     run.customers |= set(spec.customers)
+    for name, v in {**spec.meters, **(actual_meters or {})}.items():
+        run.meters[name] = run.meters.get(name, 0.0) + float(v)
     run.completed.append(step)
     if run.history and run.history[-1]["spec"]["step"] == step and actual_cost is not None:
         run.history[-1]["spec"]["cost"] = actual_cost
@@ -424,6 +494,12 @@ def complete_step(run: RunState, gset: GuardrailSet, step: str,
         if b.max_records is not None and run.records > b.max_records:
             _trip(raw, "G-03", "blast_radius", Action.halt_and_rollback,
                   "too many records changed", limit=b.max_records, actual=run.records)
+    if g.meters:
+        for name, limit in g.meters.limits.items():
+            if run.meters.get(name, 0.0) > limit:
+                _trip(raw, "G-08", "meters", Action.halt_and_rollback,
+                      f"'{name}' budget exceeded mid-run", limit=limit,
+                      actual=run.meters.get(name, 0.0))
     return _resolve(gset, raw, [], force_enforce)
 
 
